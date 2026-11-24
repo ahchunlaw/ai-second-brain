@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gemini-note-review"
+version = "0.1.0"
+description = "One-note-at-a-time Gemini analysis and human-approved PARA filing for Obsidian"
+requires-python = ">=3.10"
+dependencies = [
+    "google-genai>=1.0.0,<3.0.0",
+    "python-dotenv>=1.0.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0.0"]
+
+[project.scripts]
+gemini-note-review = "gemini_note_review.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["gemini_note_review*"]
