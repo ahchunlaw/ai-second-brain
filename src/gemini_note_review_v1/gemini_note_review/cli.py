@@ -25,6 +25,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=3.0,
         help="Seconds to wait between notes (default: 3). Use 0 to disable.",
     )
+    parser.add_argument("--max-note-chars", type=int, default=0, help="Maximum note characters sent to Gemini. 0 means no limit.",)
     return parser
 
 
@@ -33,6 +34,9 @@ def main() -> None:
     vault = args.vault.expanduser().resolve()
     guidelines_path = args.guidelines.expanduser().resolve()
     output = args.output.expanduser().resolve() if args.output else vault.parent / f"{vault.name}_gemini_review"
+
+    if args.max_note_chars < 0:
+        raise SystemExit("--max-note-chars cannot be negative.")
 
     if args.delay < 0:
         raise SystemExit("--delay cannot be negative.")
@@ -72,6 +76,13 @@ def main() -> None:
         
         try:
             note_text = read_note(note_path)
+            original_length = len(note_text)
+            
+            if args.max_note_chars > 0 and original_length > args.max_note_chars:
+                note_text = note_text[:args.max_note_chars] + "\n\n[NOTE TRUNCATED FOR TESTING]"
+                print(f"Input shortened: {original_length:,} -> {len(note_text):,} characters")
+            else:
+                print(f"Input length: {original_length:,} characters")
             if not note_text.strip():
                 print("Empty note; skipped.")
                 append_audit(log_path, relative, {"error": "empty note"}, "empty")

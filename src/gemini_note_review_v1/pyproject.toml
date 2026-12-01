@@ -17,6 +17,7 @@ dev = ["pytest>=8.0.0"]
 
 [project.scripts]
 gemini-note-review = "gemini_note_review.cli:main"
+gemini-note-benchmark = "gemini_note_review.benchmark:main"
 
 [tool.setuptools.packages.find]
 where = ["."]

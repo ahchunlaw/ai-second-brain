@@ -8,3 +8,8 @@ __pycache__/
 !.env.example
 review_output/
 *.log
+
+# Benchmark: contains your personal notes' summaries and your labels. Keep local.
+benchmark/cache/
+benchmark/results/
+benchmark/dataset.json
