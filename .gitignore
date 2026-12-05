@@ -12,10 +12,12 @@ venv/
 # Personal data
 data/*
 !data/.gitkeep
+/second_brain_index
 
 # Generated analysis
 reports/
 output/
+benchmark/
 
 # IDE
 .vscode/

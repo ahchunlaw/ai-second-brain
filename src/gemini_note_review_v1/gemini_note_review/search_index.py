@@ -217,6 +217,20 @@ def fts_or_terms(terms: list[str]) -> list[str]:
     return out
 
 
+def cjk_bigrams(terms: list[str]) -> list[str]:
+    """Overlapping 2-character pairs from Chinese/Japanese text. Most Chinese words are 2
+    characters, which the trigram index cannot hold, so these are matched by scanning."""
+    out: list[str] = []
+    for t in terms:
+        run = "".join(ch if CJK_RE.match(ch) else " " for ch in t).split()
+        for chunk in run:
+            for i in range(len(chunk) - 1):
+                pair = chunk[i:i + 2]
+                if pair not in out:
+                    out.append(pair)
+    return out[:60]
+
+
 def _quote(term: str) -> str:
     return '"' + term.replace('"', '""') + '"'  # quoting stops FTS5 reading '-' or ':' as operators
 
@@ -264,6 +278,10 @@ def search(con: sqlite3.Connection, query: str, limit: int = 5, with_links: bool
     if not raw:
         usable = fts_or_terms(terms)
         raw, mode = (_fts(con, usable, "any") if usable else _scan(con, terms, "any")), "any word"
+        if not raw:
+            pairs = cjk_bigrams(terms)  # last resort for Chinese questions with 2-character keywords
+            if pairs:
+                raw, mode = _scan(con, pairs, "any"), "any word"
 
     shown_terms = fts_or_terms(terms) or terms
     hits = []
