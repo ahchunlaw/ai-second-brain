@@ -262,6 +262,27 @@ def _fts(con: sqlite3.Connection, terms: list[str], mode: str) -> list[tuple[int
     return [(rid, -score) for rid, score in rows]  # bm25: lower is better, so flip the sign
 
 
+def expand_links(con: sqlite3.Connection, hits: list[dict[str, Any]], link_limit: int = 3) -> list[dict[str, Any]]:
+    """Notes one link away from the hits (either direction), most-connected first."""
+    if not hits:
+        return []
+    hit_ids = {h["id"] for h in hits}
+    counts: dict[int, list[int]] = {}
+    for h in hits:
+        rows = con.execute(
+            "SELECT dst_id FROM links WHERE src_id=? AND state='ok' "
+            "UNION SELECT src_id FROM links WHERE dst_id=? AND state='ok'", (h["id"], h["id"])).fetchall()
+        for (other,) in rows:
+            if other not in hit_ids and other is not None:
+                counts.setdefault(other, []).append(h["id"])
+    linked: list[dict[str, Any]] = []
+    for other, via in sorted(counts.items(), key=lambda kv: -len(kv[1]))[:link_limit]:
+        path, title, para = con.execute("SELECT path, title, para FROM notes WHERE id=?", (other,)).fetchone()
+        via_titles = [con.execute("SELECT title FROM notes WHERE id=?", (v,)).fetchone()[0] for v in via]
+        linked.append({"id": other, "path": path, "title": title, "para": para, "via": via_titles})
+    return linked
+
+
 def search(con: sqlite3.Connection, query: str, limit: int = 5, with_links: bool = False,
            link_limit: int = 3) -> dict[str, Any]:
     terms = query_terms(query)
@@ -291,21 +312,7 @@ def search(con: sqlite3.Connection, query: str, limit: int = 5, with_links: bool
         hits.append({"id": nid, "path": path, "title": title, "para": para, "status": status,
                      "score": round(score, 2), "snippet": _snippet(body, shown_terms)})
 
-    linked: list[dict[str, Any]] = []
-    if with_links and hits:
-        hit_ids = {h["id"] for h in hits}
-        counts: dict[int, list[int]] = {}
-        for h in hits:
-            rows = con.execute(
-                "SELECT dst_id FROM links WHERE src_id=? AND state='ok' "
-                "UNION SELECT src_id FROM links WHERE dst_id=? AND state='ok'", (h["id"], h["id"])).fetchall()
-            for (other,) in rows:
-                if other not in hit_ids and other is not None:
-                    counts.setdefault(other, []).append(h["id"])
-        for other, via in sorted(counts.items(), key=lambda kv: -len(kv[1]))[:link_limit]:
-            path, title, para = con.execute("SELECT path, title, para FROM notes WHERE id=?", (other,)).fetchone()
-            via_titles = [con.execute("SELECT title FROM notes WHERE id=?", (v,)).fetchone()[0] for v in via]
-            linked.append({"id": other, "path": path, "title": title, "para": para, "via": via_titles})
+    linked = expand_links(con, hits, link_limit) if with_links else []
     return {"mode": mode, "hits": hits, "linked": linked}
 
 

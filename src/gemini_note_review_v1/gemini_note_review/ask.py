@@ -24,7 +24,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from .search_index import DEFAULT_DB, open_db, search
+from .search_index import DEFAULT_DB, expand_links, open_db, search
 
 STOPWORDS = set("""a an and are as at be been but by can could did do does for from had has have how i if in
 into is it its me my of on or our should so than that the their then there these they this those to us was we
@@ -56,11 +56,19 @@ def question_to_query(question: str) -> str:
     return " ".join(kept) if kept else question
 
 
+RankFn = Callable[[sqlite3.Connection, str, int], list[dict[str, Any]]]
+
+
+def keyword_rank(con: sqlite3.Connection, question: str, k: int) -> list[dict[str, Any]]:
+    return search(con, question_to_query(question), limit=k)["hits"]
+
+
 def gather_sources(con: sqlite3.Connection, question: str, k: int = 4, with_links: bool = True,
-                   max_chars: int = 6000) -> list[dict[str, Any]]:
-    found = search(con, question_to_query(question), limit=k, with_links=with_links, link_limit=2)
-    picked = [(h, "keyword match") for h in found["hits"]] + \
-             [(h, "linked to " + ", ".join(h["via"])) for h in found["linked"]]
+                   max_chars: int = 6000, rank_fn: RankFn | None = None,
+                   why: str = "keyword match") -> list[dict[str, Any]]:
+    hits = (rank_fn or keyword_rank)(con, question, k)
+    linked = expand_links(con, hits, 2) if with_links else []
+    picked = [(h, why) for h in hits] + [(h, "linked to " + ", ".join(h["via"])) for h in linked]
     sources = []
     for n, (h, why) in enumerate(picked, start=1):
         body = con.execute("SELECT body FROM notes WHERE id=?", (h["id"],)).fetchone()[0]
@@ -143,8 +151,9 @@ def verify_citations(result: dict[str, Any], sources: list[dict[str, Any]]) -> l
 
 
 def ask(con: sqlite3.Connection, question: str, answerer: Callable[[str], dict[str, Any]],
-        k: int = 4, with_links: bool = True, max_chars: int = 6000) -> dict[str, Any]:
-    sources = gather_sources(con, question, k, with_links, max_chars)
+        k: int = 4, with_links: bool = True, max_chars: int = 6000, rank_fn: RankFn | None = None,
+        why: str = "keyword match") -> dict[str, Any]:
+    sources = gather_sources(con, question, k, with_links, max_chars, rank_fn, why)
     if not sources:  # nothing matched: do not spend an API call
         return {"question": question, "sources": [], "answerable": False, "answer":
                 "No notes matched this question, so there is nothing to answer from.",
@@ -189,7 +198,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-k", type=int, default=4, help="Number of matching notes to send (default 4).")
     p.add_argument("--no-links", action="store_true", help="Do not add notes linked to the matches.")
     p.add_argument("--max-chars", type=int, default=6000, help="Maximum characters sent per note (default 6000).")
-    p.add_argument("--model", help="Override GEMINI_MODEL from .env.")
+    p.add_argument("--model", help="Override GEMINI_MODEL from .env (the ANSWERING model).")
+    p.add_argument("--retrieval", choices=["keyword", "semantic", "hybrid", "hybrid-top2"], default="keyword",
+                   help="How notes are found. hybrid/semantic need vectors: run `semantic build` first.")
+    p.add_argument("--embedder", choices=["ollama", "gemini"], default="ollama",
+                   help="Embedding backend for hybrid/semantic (default: ollama, i.e. bge-m3).")
+    p.add_argument("--embed-model", help="Embedding model name (default: bge-m3 / gemini-embedding-001).")
+    p.add_argument("--cache", type=Path, help="Vector cache file (default: embeddings.sqlite beside the index).")
     p.add_argument("--dry-run", action="store_true",
                    help="Show which notes would be sent and how large the prompt is. No API call, no key needed.")
     return p
@@ -207,8 +222,14 @@ def main() -> None:
     db = args.db.expanduser()
     con = open_db(db)
 
+    try:
+        from .semantic import build_ranker
+        rank_fn, why, _ = build_ranker(args.retrieval, con, db, args.embedder, args.embed_model, args.cache)
+    except (RuntimeError, ValueError) as exc:
+        raise SystemExit(f"Setup failed: {exc}") from exc
+
     if args.dry_run:
-        sources = gather_sources(con, args.question, args.k, not args.no_links, args.max_chars)
+        sources = gather_sources(con, args.question, args.k, not args.no_links, args.max_chars, rank_fn, why)
         print(f"Search query used: {question_to_query(args.question)!r}")
         if not sources:
             print("No notes matched. Nothing would be sent.")
@@ -228,7 +249,7 @@ def main() -> None:
         raise SystemExit(f"Setup failed: {exc}") from exc
 
     try:
-        r = ask(con, args.question, answerer, args.k, not args.no_links, args.max_chars)
+        r = ask(con, args.question, answerer, args.k, not args.no_links, args.max_chars, rank_fn, why)
     except Exception as exc:
         raise SystemExit(f"Gemini call failed: {type(exc).__name__}: {exc}") from exc
     print_result(r)
