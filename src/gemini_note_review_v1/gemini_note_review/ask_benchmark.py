@@ -27,7 +27,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from .ask import RankFn, build_prompt, gather_sources, verify_citations
+from .ask import RankFn, build_prompt, gather_sources, source_label, verify_citations
 from .retrieval_benchmark import load_questions, resolve_sources
 from .search_index import DEFAULT_DB, open_db
 
@@ -54,7 +54,8 @@ def cache_write(cache_dir: Path, key: str, result: dict[str, Any], meta: dict[st
 
 
 # ---------------------------------------------------------------- running
-def run_questions(con: sqlite3.Connection, questions: list[dict[str, Any]], *, rank_fn: RankFn | None, why: str,
+def run_questions(con: sqlite3.Connection, questions: list[dict[str, Any]], *, rank_fn: RankFn | None = None,
+                  why: str = "keyword match", gather_fn: Callable[..., list[dict[str, Any]]] | None = None,
                   get_answerer: Callable[[], Answerer], model: str, cache_dir: Path, k: int = 5,
                   with_links: bool = True, max_chars: int = 6000, delay: float = 3.0, refresh: bool = False,
                   dry_run: bool = False, log: Callable[[str], None] = print) -> list[dict[str, Any]]:
@@ -62,12 +63,14 @@ def run_questions(con: sqlite3.Connection, questions: list[dict[str, Any]], *, r
     answerer: Answerer | None = None
     need_pause = False
     for n, item in enumerate(questions, start=1):
-        sources = gather_sources(con, item["q"], k, with_links, max_chars, rank_fn, why)
+        sources = (gather_fn(con, item["q"], k, with_links, max_chars) if gather_fn
+                   else gather_sources(con, item["q"], k, with_links, max_chars, rank_fn, why))
         expected = item["expected_paths"]
-        sent = [s["path"] for s in sources]
+        sent = list(dict.fromkeys(s["path"] for s in sources))  # one entry per note, in order
         e: dict[str, Any] = {
             "q": item["q"], "expected_sources": item["sources"], "has_source": bool(expected),
-            "sent": sent, "retrieved": bool(expected & set(sent)), "sources": sources,
+            "sent": sent, "sent_sections": [source_label(s) for s in sources],
+            "retrieved": bool(expected & set(sent)), "sources": sources,
             "result": None, "citations": [], "unverified": 0, "error": None, "cached": False, "no_call": False}
         entries.append(e)
         tag = f"[{n}/{len(questions)}] {item['q']}"
@@ -86,7 +89,7 @@ def run_questions(con: sqlite3.Connection, questions: list[dict[str, Any]], *, r
             log(f"{tag}: cached")
         elif dry_run:
             e["error"] = "dry run: would call model"
-            log(f"{tag}: WOULD CALL MODEL ({len(prompt):,} chars, {len(sources)} notes)")
+            log(f"{tag}: WOULD CALL MODEL ({len(prompt):,} chars, {len(sources)} sources)")
             continue
         else:
             if need_pause and delay > 0:
@@ -157,8 +160,8 @@ def pct(x: float | None) -> str:
 def render_report(entries: list[dict[str, Any]], s: dict[str, Any], meta: dict[str, Any]) -> str:
     L = [f"# Answer benchmark: {meta['run_id']}\n",
          "| Setting | Value |\n|---|---|"]
-    for key in ("answering_model", "retrieval", "notes_sent_k", "links", "index_built", "dataset_questions"):
-        L.append(f"| {key} | {meta[key]} |")
+    for key in ("answering_model", "retrieval", "unit", "notes_sent_k", "links", "index_built", "dataset_questions"):
+        L.append(f"| {key} | {meta.get(key, '')} |")
     L.append("")
     if s["failed_calls"]:
         L.append(f"> **Incomplete:** {s['failed_calls']} call(s) failed. Re-run the same command; cached answers are reused.\n")
@@ -196,6 +199,8 @@ def render_report(entries: list[dict[str, Any]], s: dict[str, Any], meta: dict[s
             L.append(f"### {e['q']}")
             L.append(f"- Expected: {', '.join(e['expected_sources']) or '(no note has the answer)'}")
             L.append("- Notes sent: " + (", ".join(e["sent"]) or "(none)"))
+            if any(" > " in x for x in e.get("sent_sections", [])):
+                L.append("- Passages sent: " + "; ".join(e["sent_sections"]))
             L.append(f"- Model's answer: {e['result']['answer'].strip()}")
             for c in e["citations"]:
                 L.append(f"  - [{c['source']}] {'OK' if c['verified'] else 'NOT FOUND IN NOTE'}: \"{c['quote'][:140]}\"")
@@ -224,11 +229,15 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="ask_benchmark", description="Check the whole ask pipeline on your questions.")
     p.add_argument("--db", type=Path, default=DEFAULT_DB)
     p.add_argument("--dataset", type=Path, default=Path("benchmark/ask_dataset.json"))
-    p.add_argument("--retrieval", choices=["keyword", "semantic", "hybrid", "hybrid-top2"], default="hybrid-top2")
+    p.add_argument("--retrieval", choices=["keyword", "semantic", "hybrid", "hybrid-top2", "hybrid-title"],
+                   default="hybrid-title")
+    p.add_argument("--unit", choices=["auto", "passage", "note"], default="auto",
+                   help="Send passages or whole notes (auto = passages when the index has them).")
+    p.add_argument("--per-note", type=int, default=4, help="Most passages from any one note (default 4).")
     p.add_argument("--embedder", choices=["ollama", "gemini"], default="ollama")
     p.add_argument("--embed-model", help="Embedding model name (default bge-m3).")
     p.add_argument("--vectors", type=Path, help="Vector cache file (default: embeddings.sqlite beside the index).")
-    p.add_argument("-k", type=int, default=5, help="Notes sent to the model per question (default 5).")
+    p.add_argument("-k", type=int, help="Sources sent per question: passages (default 6) or notes (default 5).")
     p.add_argument("--no-links", action="store_true")
     p.add_argument("--max-chars", type=int, default=6000)
     p.add_argument("--model", help="ANSWERING model; overrides GEMINI_MODEL from .env.")
@@ -246,18 +255,19 @@ def main() -> None:
         except Exception:
             pass
     args = build_parser().parse_args()
-    if args.k < 1 or args.delay < 0 or args.max_chars < 200:
-        raise SystemExit("-k must be >= 1, --delay >= 0 and --max-chars >= 200.")
+    if (args.k is not None and args.k < 1) or args.delay < 0 or args.max_chars < 200 or args.per_note < 1:
+        raise SystemExit("-k and --per-note must be >= 1, --delay >= 0 and --max-chars >= 200.")
     dataset = args.dataset.expanduser().resolve()
     try:
         questions, warnings = load_questions(dataset)
         con = open_db(args.db.expanduser())
         resolve_sources(con, questions)
-        from .semantic import build_ranker
-        rank_fn, why, _ = build_ranker(args.retrieval, con, args.db, args.embedder, args.embed_model,
-                                       args.vectors, ensure=True)
+        from .passages import build_gatherer
+        gather_fn, why, unit, _ = build_gatherer(con, args.db, args.unit, args.retrieval, args.embedder,
+                                                 args.embed_model, args.vectors, ensure=True, per_note=args.per_note)
     except (ValueError, RuntimeError) as exc:
         raise SystemExit(f"Setup failed: {exc}") from exc
+    k = args.k or (6 if unit == "passage" else 5)
     for w in warnings:
         print(f"Warning: {w}")
 
@@ -273,17 +283,17 @@ def main() -> None:
         return GeminiAnswerer(load_settings()[0], model)
 
     run_id = "_".join(x for x in [datetime.now().strftime("%Y%m%d-%H%M%S"), args.label] if x)
-    print(f"Run: {run_id}\nAnswering model: {model}   Retrieval: {why}   Notes sent: {args.k}\n")
+    print(f"Run: {run_id}\nAnswering model: {model}   Retrieval: {why}   Sources sent: {k}\n")
     try:
-        entries = run_questions(con, questions, rank_fn=rank_fn, why=why, get_answerer=get_answerer, model=model,
-                                cache_dir=dataset.parent / "ask_cache", k=args.k, with_links=not args.no_links,
+        entries = run_questions(con, questions, gather_fn=gather_fn, why=why, get_answerer=get_answerer, model=model,
+                                cache_dir=dataset.parent / "ask_cache", k=k, with_links=not args.no_links,
                                 max_chars=args.max_chars, delay=args.delay, refresh=args.refresh, dry_run=args.dry_run)
     except KeyboardInterrupt:
         raise SystemExit(1)
     if args.dry_run:
         return
     s = score(entries, {q["q"]: q["expected_paths"] for q in questions})
-    meta = {"run_id": run_id, "answering_model": model, "retrieval": why, "notes_sent_k": args.k,
+    meta = {"run_id": run_id, "answering_model": model, "retrieval": why, "notes_sent_k": k, "unit": unit,
             "links": "off" if args.no_links else "on",
             "index_built": con.execute("SELECT value FROM meta WHERE key='built_at'").fetchone()[0],
             "dataset_questions": len(questions)}

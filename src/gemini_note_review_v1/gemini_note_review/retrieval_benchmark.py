@@ -227,6 +227,8 @@ def build_parser() -> argparse.ArgumentParser:
                         "(for example: --embedder ollama gemini). Missing note vectors are built first.")
     p.add_argument("--embed-model", help="Embedding model name for ollama (default bge-m3).")
     p.add_argument("--cache", type=Path, help="Vector cache file (default: embeddings.sqlite beside the index).")
+    p.add_argument("--no-passages", action="store_true",
+                   help="Skip the passage strategies (by default they are scored too when the index has passages).")
     p.add_argument("--label", default="", help="Short tag for this run, e.g. keyword-baseline.")
     return p
 
@@ -260,6 +262,24 @@ def main() -> None:
                 strategies[f"{mode} [{embedder.name}]"] = fn
     except (RuntimeError, ValueError) as exc:
         raise SystemExit(f"Embedding setup failed: {exc}") from exc
+    try:
+        from .passages import (PassageSemanticIndex, ensure_passage_embeddings, has_chunks, make_passage_rankers,
+                               note_view)
+        if not args.no_passages and has_chunks(con):
+            strategies["passage keyword"] = note_view(make_passage_rankers(None, question_to_query)["keyword"])
+            for kind in args.embedder:
+                from .embedders import make_embedder
+                from .semantic import default_cache_path, open_cache
+                embedder = make_embedder(kind, args.embed_model if kind == "ollama" else None)
+                cache = open_cache(args.cache or default_cache_path(args.db))
+                r = ensure_passage_embeddings(con, cache, embedder)
+                print(f"{embedder.name}: {r['embedded_now']} passages embedded now, {r['already_cached']} cached.")
+                rankers = make_passage_rankers(PassageSemanticIndex(con, cache, embedder), question_to_query)
+                for mode, fn in rankers.items():
+                    if mode != "keyword":
+                        strategies[f"passage {mode} [{embedder.name}]"] = note_view(fn)
+    except (RuntimeError, ValueError) as exc:
+        raise SystemExit(f"Passage setup failed: {exc}") from exc
     res = evaluate(con, questions, strategies)
     built = con.execute("SELECT value FROM meta WHERE key='built_at'").fetchone()[0]
     n_notes = con.execute("SELECT COUNT(*) FROM notes").fetchone()[0]

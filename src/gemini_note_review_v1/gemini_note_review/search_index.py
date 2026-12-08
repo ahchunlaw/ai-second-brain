@@ -30,6 +30,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from .chunking import MIN_CHARS, OVERLAP, TARGET, chunk_note
 from .vault import current_category, discover_notes, read_note
 
 DEFAULT_DB = Path("index/second_brain.db")
@@ -117,6 +118,10 @@ CREATE TABLE links(
 CREATE INDEX links_src ON links(src_id);
 CREATE INDEX links_dst ON links(dst_id);
 CREATE VIRTUAL TABLE notes_fts USING fts5(title, body, tokenize='trigram');
+CREATE TABLE chunks(
+    id INTEGER PRIMARY KEY, note_id INTEGER, ord INTEGER, heading TEXT, text TEXT, chars INTEGER);
+CREATE INDEX chunks_note ON chunks(note_id);
+CREATE VIRTUAL TABLE chunks_fts USING fts5(title, heading, body, tokenize='trigram');
 """
 
 
@@ -164,6 +169,15 @@ def build_index(vault: Path, db_path: Path) -> dict[str, int]:
             con.execute("INSERT INTO notes_fts(rowid, title, body) VALUES (?,?,?)",
                         (n["id"], n["title"], n["text"]))
 
+        n_chunks = 0
+        for n in parsed:  # passages: what retrieval actually searches and sends to the model
+            for c in chunk_note(n["text"]):
+                n_chunks += 1
+                con.execute("INSERT INTO chunks VALUES (?,?,?,?,?,?)",
+                            (n_chunks, n["id"], c["ord"], c["heading"], c["text"], len(c["text"])))
+                con.execute("INSERT INTO chunks_fts(rowid, title, heading, body) VALUES (?,?,?,?)",
+                            (n_chunks, n["title"], c["heading"], c["text"]))
+
         by_stem: dict[str, list[int]] = {}
         by_path: dict[str, int] = {}
         for n in parsed:
@@ -183,6 +197,7 @@ def build_index(vault: Path, db_path: Path) -> dict[str, int]:
 
         con.execute("INSERT INTO meta VALUES ('vault', ?)", (str(vault),))
         con.execute("INSERT INTO meta VALUES ('built_at', ?)", (datetime.now().isoformat(timespec="seconds"),))
+        con.execute("INSERT INTO meta VALUES ('chunking', ?)", (f"target={TARGET} min={MIN_CHARS} overlap={OVERLAP}",))
         con.commit()
     except Exception:
         con.close()
@@ -190,7 +205,7 @@ def build_index(vault: Path, db_path: Path) -> dict[str, int]:
         raise
     con.close()
     os.replace(tmp, db_path)  # swap in only when the whole build succeeded
-    return {"notes": len(parsed), "links": n_links, "problem_links": n_broken}
+    return {"notes": len(parsed), "links": n_links, "problem_links": n_broken, "passages": n_chunks}
 
 
 # ---------------------------------------------------------------- search
@@ -317,6 +332,10 @@ def search(con: sqlite3.Connection, query: str, limit: int = 5, with_links: bool
 
 
 # ---------------------------------------------------------------- stats
+def _has_table(con: sqlite3.Connection, name: str) -> bool:
+    return con.execute("SELECT 1 FROM sqlite_master WHERE name=?", (name,)).fetchone() is not None
+
+
 def stats(con: sqlite3.Connection) -> dict[str, Any]:
     one = lambda sql: con.execute(sql).fetchone()[0]  # noqa: E731
     notes = one("SELECT COUNT(*) FROM notes")
@@ -332,6 +351,7 @@ def stats(con: sqlite3.Connection) -> dict[str, Any]:
         "notes_with_any_link": linked_notes,
         "orphans": notes - linked_notes,
         "notes_with_status": one("SELECT COUNT(*) FROM notes WHERE status != ''"),
+        "passages": one("SELECT COUNT(*) FROM chunks") if _has_table(con, "chunks") else None,
         "by_folder": dict(con.execute("SELECT COALESCE(NULLIF(folder,''),'(vault root)'), COUNT(*) "
                                       "FROM notes GROUP BY 1 ORDER BY 2 DESC").fetchall()),
         "broken_examples": [f"{p} -> [[{t}]]" for p, t in con.execute(
@@ -377,7 +397,8 @@ def main() -> None:
             r = build_index(args.vault.expanduser(), db)
         except Exception as exc:
             raise SystemExit(f"Build failed: {exc}") from exc
-        print(f"Indexed {r['notes']} notes, {r['links']} links ({r['problem_links']} broken or ambiguous).")
+        print(f"Indexed {r['notes']} notes in {r['passages']} passages, {r['links']} links "
+              f"({r['problem_links']} broken or ambiguous).")
         print(f"Database: {db.resolve()}  (contains your note text; keep it out of GitHub)")
         if r["links"] == 0:
             print("No [[wiki-links]] found yet, so link expansion has nothing to use.")
@@ -390,6 +411,8 @@ def main() -> None:
         print(f"Links: {s['links_ok']} ok, {s['links_broken']} broken, {s['links_ambiguous']} ambiguous")
         print(f"Notes connected by at least one link: {s['notes_with_any_link']}   Orphans: {s['orphans']}")
         print(f"Notes with a frontmatter status: {s['notes_with_status']}")
+        print("Passages: " + (str(s["passages"]) if s["passages"] is not None
+                              else "none (this index predates passages; rebuild it)"))
         print("By folder: " + ", ".join(f"{k}: {v}" for k, v in s["by_folder"].items()))
         for ex in s["broken_examples"]:
             print(f"  broken: {ex}")

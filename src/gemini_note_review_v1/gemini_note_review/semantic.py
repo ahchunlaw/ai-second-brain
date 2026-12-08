@@ -70,14 +70,12 @@ def default_cache_path(db: Path) -> Path:
 
 
 # ---------------------------------------------------------------- building vectors
-def ensure_embeddings(index: sqlite3.Connection, cache: sqlite3.Connection, embedder: Any,
-                      batch: int = 16, log: Callable[[str], None] = print) -> dict[str, int]:
-    """Embed every note that has no vector yet for this model. Resumable: saves after each batch."""
-    notes = index.execute("SELECT title, body FROM notes ORDER BY id").fetchall()
+def _embed_missing(cache: sqlite3.Connection, embedder: Any, texts: list[str], unit: str,
+                   batch: int, log: Callable[[str], None]) -> int:
+    """Embed the texts that have no vector yet for this model; saves after each batch. Returns how many."""
     have = {h for (h,) in cache.execute("SELECT text_hash FROM doc_vectors WHERE model=?", (embedder.name,))}
     todo: dict[str, str] = {}
-    for title, body in notes:
-        text = embed_text(title, body)
+    for text in texts:
         h = text_hash(text)
         if h not in have and h not in todo:
             todo[h] = text
@@ -88,8 +86,16 @@ def ensure_embeddings(index: sqlite3.Connection, cache: sqlite3.Connection, embe
         cache.executemany("INSERT OR REPLACE INTO doc_vectors VALUES (?,?,?,?)",
                           [(h, embedder.name, len(v), pack(v)) for (h, _), v in zip(chunk, vectors)])
         cache.commit()
-        log(f"  embedded {min(i + batch, len(items))}/{len(items)} notes with {embedder.name}")
-    return {"notes": len(notes), "embedded_now": len(items), "already_cached": len(notes) - len(items)}
+        log(f"  embedded {min(i + batch, len(items))}/{len(items)} {unit} with {embedder.name}")
+    return len(items)
+
+
+def ensure_embeddings(index: sqlite3.Connection, cache: sqlite3.Connection, embedder: Any,
+                      batch: int = 16, log: Callable[[str], None] = print) -> dict[str, int]:
+    """Embed every note that has no vector yet for this model. Resumable: saves after each batch."""
+    notes = index.execute("SELECT title, body FROM notes ORDER BY id").fetchall()
+    done = _embed_missing(cache, embedder, [embed_text(t, b) for t, b in notes], "notes", batch, log)
+    return {"notes": len(notes), "embedded_now": done, "already_cached": len(notes) - done}
 
 
 # ---------------------------------------------------------------- ranking
@@ -226,6 +232,13 @@ def main() -> None:
             r = ensure_embeddings(index, cache, embedder)
             print(f"{embedder.name}: {r['embedded_now']} embedded now, {r['already_cached']} already cached "
                   f"({r['notes']} notes).")
+            from .passages import ensure_passage_embeddings, has_chunks
+            if has_chunks(index):
+                p = ensure_passage_embeddings(index, cache, embedder)
+                print(f"{embedder.name}: {p['embedded_now']} passages embedded now, {p['already_cached']} already "
+                      f"cached ({p['passages']} passages).")
+            else:
+                print("This index has no passages yet. Rebuild it with search_index build to enable passage search.")
             return
         sem = SemanticIndex(index, cache, embedder)
         hits = make_rankers(index, sem, question_to_query)[args.mode](index, args.query, args.limit)
