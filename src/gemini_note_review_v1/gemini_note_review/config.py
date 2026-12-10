@@ -17,6 +17,22 @@ def load_settings() -> tuple[str, str]:
     return api_key, model
 
 
+def _env_path(name: str) -> Path | None:
+    load_dotenv()
+    value = os.getenv(name, "").strip().strip('"').strip("'")
+    return Path(value).expanduser() if value else None
+
+
+def default_db() -> Path | None:
+    """SECOND_BRAIN_DB from .env: the index you use every day (the LIVE index)."""
+    return _env_path("SECOND_BRAIN_DB")
+
+
+def default_vault() -> Path | None:
+    """SECOND_BRAIN_VAULT from .env: your Obsidian vault."""
+    return _env_path("SECOND_BRAIN_VAULT")
+
+
 def read_guidelines(path: Path) -> str:
     if not path.is_file():
         raise FileNotFoundError(f"Guidelines file not found: {path}")

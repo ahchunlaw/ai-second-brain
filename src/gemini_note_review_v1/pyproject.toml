@@ -18,6 +18,9 @@ dev = ["pytest>=8.0.0"]
 [project.scripts]
 gemini-note-review = "gemini_note_review.cli:main"
 gemini-note-benchmark = "gemini_note_review.benchmark:main"
+brain-sync = "gemini_note_review.sync:main"
+brain-ask = "gemini_note_review.ask:main"
+brain-move = "gemini_note_review.move:main"
 
 [tool.setuptools.packages.find]
 where = ["."]

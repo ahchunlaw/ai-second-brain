@@ -5,9 +5,10 @@ import argparse
 from pathlib import Path
 
 from .analyzer import GeminiNoteAnalyzer
+from .automove import DEFAULT_ARCHIVE_CONFIDENCE, DEFAULT_MIN_CONFIDENCE, run_auto
 from .config import load_settings, read_guidelines
 from .review import append_audit, review_one
-from .vault import discover_notes, read_note
+from .vault import current_category, default_output_dir, discover_notes, read_note
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -26,6 +27,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Seconds to wait between notes (default: 3). Use 0 to disable.",
     )
     parser.add_argument("--max-note-chars", type=int, default=0, help="Maximum note characters sent to Gemini. 0 means no limit.",)
+    parser.add_argument("--auto", action="store_true",
+                        help="File confident notes WITHOUT asking. Only notes outside the PARA folders (Inbox, root) are "
+                             "considered; unsure ones stay put. Writes a summary and can be undone.")
+    parser.add_argument("--plan", action="store_true",
+                        help="Like --auto, but move nothing: analyse and write the summary of what WOULD move.")
+    parser.add_argument("--min-confidence", type=float, default=DEFAULT_MIN_CONFIDENCE,
+                        help=f"Bar for Projects/Areas/Resources in --auto/--plan (default {DEFAULT_MIN_CONFIDENCE}).")
+    parser.add_argument("--archive-confidence", type=float, default=DEFAULT_ARCHIVE_CONFIDENCE,
+                        help=f"Higher bar for Archives (default {DEFAULT_ARCHIVE_CONFIDENCE}).")
     return parser
 
 
@@ -33,7 +43,11 @@ def main() -> None:
     args = build_parser().parse_args()
     vault = args.vault.expanduser().resolve()
     guidelines_path = args.guidelines.expanduser().resolve()
-    output = args.output.expanduser().resolve() if args.output else vault.parent / f"{vault.name}_gemini_review"
+    output = args.output.expanduser().resolve() if args.output else default_output_dir(vault)
+    auto = args.auto or args.plan
+    for name, value in (("--min-confidence", args.min_confidence), ("--archive-confidence", args.archive_confidence)):
+        if not 0 <= value <= 1:
+            raise SystemExit(f"{name} must be between 0 and 1.")
 
     if args.max_note_chars < 0:
         raise SystemExit("--max-note-chars cannot be negative.")
@@ -58,9 +72,24 @@ def main() -> None:
         print("No eligible Markdown notes found.")
         return
 
-    selected = notes[:args.limit]
     log_path = output / "review_log.jsonl"
     output.mkdir(parents=True, exist_ok=True)
+
+    if auto:
+        unfiled = [n for n in notes if current_category(vault, n) is None]
+        selected = unfiled[:args.limit]
+        mode = "plan" if args.plan else "auto"
+        print(f"Vault: {vault}\nModel: {args.model or configured_model}   Mode: {mode}")
+        print(f"{len(notes) - len(unfiled)} note(s) already in a PARA folder will not be touched. "
+              f"{len(unfiled)} outside PARA; analysing {len(selected)} this run.")
+        if not selected:
+            print("Nothing to file.")
+            return
+        run_auto(vault, selected, analyzer, guidelines, output, mode, args.min_confidence, args.archive_confidence,
+                 args.delay, args.max_note_chars, args.model or configured_model, len(notes) - len(unfiled))
+        return
+
+    selected = notes[:args.limit]
 
     print(f"Vault: {vault}")
     print(f"Guidelines: {guidelines_path}")
@@ -73,6 +102,7 @@ def main() -> None:
         print(f"\n[{index}/{len(selected)}] Analysing {relative} ...")
         
         should_stop = False
+        action = "continue"
         
         try:
             note_text = read_note(note_path)

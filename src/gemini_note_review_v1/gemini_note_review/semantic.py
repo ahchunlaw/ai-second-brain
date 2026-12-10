@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .embedders import l2_normalise, make_embedder
-from .search_index import DEFAULT_DB, open_db, search
+from .search_index import db_default, open_db, search
 
 EMBED_CHARS = 6000
 RRF_K = 60
@@ -117,7 +117,7 @@ class SemanticIndex:
         if missing:
             raise RuntimeError(
                 f"{len(missing)} note(s) have no {embedder.name} vector yet (for example {missing[0]}). "
-                "Build them first:  python -m gemini_note_review.semantic --db <db> build")
+                "Build them first:  python -m gemini_note_review.sync")
         self.dim = len(self.items[0]["vec"]) if self.items else 0
 
     def query_vector(self, question: str) -> list[float]:
@@ -201,7 +201,7 @@ def build_ranker(retrieval: str, index: sqlite3.Connection, db: Path, embedder_k
 # ---------------------------------------------------------------- CLI
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="semantic", description="Meaning-based search over the vault index.")
-    p.add_argument("--db", type=Path, default=DEFAULT_DB)
+    p.add_argument("--db", type=Path, default=db_default())
     p.add_argument("--cache", type=Path, help="Vector cache file (default: embeddings.sqlite beside the index).")
     p.add_argument("--embedder", choices=["ollama", "gemini"], default="ollama")
     p.add_argument("--model", help="Embedding model name (default: bge-m3 for ollama, gemini-embedding-001 for gemini).")

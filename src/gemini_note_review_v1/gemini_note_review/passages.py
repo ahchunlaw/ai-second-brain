@@ -32,7 +32,7 @@ from typing import Any, Callable
 from .ask import gather_sources, question_to_query
 from .chunking import embed_text as passage_embed_text
 from .embedders import make_embedder
-from .search_index import (CJK_RE, DEFAULT_DB, _has_table, _quote, cjk_bigrams, expand_links, fts_or_terms, nfc,
+from .search_index import (CJK_RE, _has_table, _quote, cjk_bigrams, db_default, expand_links, fts_or_terms, nfc,
                            open_db, query_terms)
 from .semantic import (SemanticIndex, _embed_missing, default_cache_path, guarded_fuse, open_cache, rrf_fuse,
                        text_hash, unpack)
@@ -135,7 +135,7 @@ class PassageSemanticIndex(SemanticIndex):
         if missing:
             raise RuntimeError(
                 f"{len(missing)} passage(s) have no {embedder.name} vector yet (for example in {missing[0]}). "
-                "Build them first:  python -m gemini_note_review.semantic --db <db> build")
+                "Build them first:  python -m gemini_note_review.sync")
         self.dim = len(self.items[0]["vec"]) if self.items else 0
 
     def rank(self, question: str, k: int = 5) -> list[dict[str, Any]]:
@@ -221,17 +221,34 @@ def make_passage_rankers(sem: PassageSemanticIndex | None, keyword_query: Callab
     return rankers
 
 
-def diversify(hits: list[dict[str, Any]], k: int, per_note: int = PER_NOTE) -> list[dict[str, Any]]:
-    """Best k passages, with at most `per_note` from any one note so a long note cannot crowd out the rest."""
+def diversify(hits: list[dict[str, Any]], k: int, per_note: int = PER_NOTE, spread: bool = True) -> list[dict[str, Any]]:
+    """Choose k passages from a ranked list.
+
+    * Passages promoted because the question NAMED their note come first, up to `per_note` each:
+      naming a note asks for depth on it.
+    * The rest are chosen breadth-first when `spread` is on: the best passage of every note, then
+      the second best of every note, and so on up to `per_note`. A note with five strong passages
+      cannot push out a short note that has one. With `spread` off, passages are simply taken in
+      rank order with at most `per_note` per note."""
     counts: dict[int, int] = {}
-    out = []
-    for h in hits:
-        if counts.get(h["note_id"], 0) >= per_note:
-            continue
+    chosen: set[int] = set()
+    out: list[dict[str, Any]] = []
+
+    def take(h: dict[str, Any], cap: int) -> bool:
+        if h["id"] in chosen or counts.get(h["note_id"], 0) >= cap:
+            return False
+        chosen.add(h["id"])
         counts[h["note_id"]] = counts.get(h["note_id"], 0) + 1
         out.append(h)
-        if len(out) == k:
-            break
+        return len(out) == k
+
+    for h in hits:
+        if h.get("via_title") and take(h, per_note):
+            return out
+    for cap in (range(1, per_note + 1) if spread else [per_note]):
+        for h in hits:
+            if take(h, cap):
+                return out
     return out
 
 
@@ -255,10 +272,10 @@ def note_view(rank_fn: RankFn, depth: int = 40) -> RankFn:
 # ---------------------------------------------------------------- what is sent to the model
 def gather_passages(con: sqlite3.Connection, question: str, k: int = 6, with_links: bool = True,
                     rank_fn: RankFn | None = None, why: str = "keyword match",
-                    per_note: int = PER_NOTE) -> list[dict[str, Any]]:
+                    per_note: int = PER_NOTE, spread: bool = True) -> list[dict[str, Any]]:
     if rank_fn is None:
         rank_fn = make_passage_rankers(None, question_to_query)["keyword"]
-    picked = diversify(rank_fn(con, question, max(k * 4, 24)), k, per_note)
+    picked = diversify(rank_fn(con, question, max(k * 4, 24)), k, per_note, spread)
     first_seen: dict[int, int] = {}
     for h in picked:
         first_seen.setdefault(h["note_id"], len(first_seen))
@@ -282,6 +299,11 @@ def gather_passages(con: sqlite3.Connection, question: str, k: int = 6, with_lin
     return sources
 
 
+def default_retrieval(unit: str) -> str:
+    """The strategy `ask` uses when you do not choose one."""
+    return "hybrid-title" if unit == "passage" else "hybrid-top2"
+
+
 def resolve_unit(con: sqlite3.Connection, unit: str) -> str:
     if unit == "auto":
         return "passage" if has_chunks(con) else "note"
@@ -293,7 +315,7 @@ def resolve_unit(con: sqlite3.Connection, unit: str) -> str:
 
 def build_gatherer(con: sqlite3.Connection, db: Path, unit: str, retrieval: str, embedder_kind: str = "ollama",
                    embed_model: str | None = None, cache_path: Path | None = None, ensure: bool = False,
-                   per_note: int = PER_NOTE, log: Callable[[str], None] = print
+                   per_note: int = PER_NOTE, spread: bool = True, log: Callable[[str], None] = print
                    ) -> tuple[GatherFn, str, str, str | None]:
     """Returns (gather(con, question, k, with_links, max_chars), label, unit used, embedder name)."""
     unit = resolve_unit(con, unit)
@@ -318,14 +340,14 @@ def build_gatherer(con: sqlite3.Connection, db: Path, unit: str, retrieval: str,
     why = f"{retrieval} passage match" + (f" ({emb_name})" if emb_name else "")
 
     def gather_pass(c: sqlite3.Connection, q: str, k: int, with_links: bool, max_chars: int) -> list[dict[str, Any]]:
-        return gather_passages(c, q, k, with_links, rank_fn, why, per_note)
+        return gather_passages(c, q, k, with_links, rank_fn, why, per_note, spread)
     return gather_pass, why, "passage", emb_name
 
 
 # ---------------------------------------------------------------- CLI: look at passages
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="passages", description="Inspect how notes were split, and search passages.")
-    p.add_argument("--db", type=Path, default=DEFAULT_DB)
+    p.add_argument("--db", type=Path, default=db_default())
     p.add_argument("--embedder", choices=["ollama", "gemini"], default="ollama")
     p.add_argument("--embed-model")
     sub = p.add_subparsers(dest="cmd", required=True)

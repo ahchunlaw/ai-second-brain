@@ -24,7 +24,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from .search_index import DEFAULT_DB, expand_links, open_db, search
+from .search_index import db_default, expand_links, open_db, search
 
 STOPWORDS = set("""a an and are as at be been but by can could did do does for from had has have how i if in
 into is it its me my of on or our should so than that the their then there these they this those to us was we
@@ -136,8 +136,16 @@ class GeminiAnswerer:
 
 
 # ---------------------------------------------------------------- checking
+# Markdown decoration is not wording: "**Diagnosing the failure.** My first..." and the same sentence
+# without the asterisks are the same quote. Both the note and the quote are cleaned the same way, so
+# only formatting is ignored; any change to the words still fails the check.
+_LINE_MARKS_RE = re.compile(r"(?m)^[ \t]*(?:#{1,6}[ \t]+|>[ \t]?|[-*+][ \t]+|\d+[.)][ \t]+)")
+_INLINE_MARKS_RE = re.compile(r"\*+|`+|~~|==|__|\[\[|\]\]")
+
+
 def _norm(text: str) -> str:
-    return re.sub(r"\s+", " ", unicodedata.normalize("NFC", text)).strip().casefold()
+    text = _INLINE_MARKS_RE.sub("", _LINE_MARKS_RE.sub("", unicodedata.normalize("NFC", text)))
+    return re.sub(r"\s+", " ", text).strip().casefold()
 
 
 def verify_citations(result: dict[str, Any], sources: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -151,6 +159,19 @@ def verify_citations(result: dict[str, Any], sources: list[dict[str, Any]]) -> l
         out.append({"source": c.get("source"), "quote": quote, "verified": ok,
                     "path": src["path"] if src else None, "title": src["title"] if src else None})
     return out
+
+
+class RetrievalError(RuntimeError):
+    """Finding the notes failed (for example Ollama is not running); the answering model was never called."""
+
+
+def guard_retrieval(gather_fn: Callable[..., list[dict[str, Any]]]) -> Callable[..., list[dict[str, Any]]]:
+    def guarded(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        try:
+            return gather_fn(*args, **kwargs)
+        except (RuntimeError, ValueError, OSError) as exc:
+            raise RetrievalError(str(exc)) from exc
+    return guarded
 
 
 def ask(con: sqlite3.Connection, question: str, answerer: Callable[[str], dict[str, Any]],
@@ -207,18 +228,22 @@ def print_result(r: dict[str, Any]) -> None:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="ask", description="Ask a question about your notes. Read-only.")
     p.add_argument("question")
-    p.add_argument("--db", type=Path, default=DEFAULT_DB, help="Index built by search_index (default: index/second_brain.db).")
+    p.add_argument("--db", type=Path, default=db_default(),
+                   help="Index to ask (default: SECOND_BRAIN_DB from .env, else index/second_brain.db).")
     p.add_argument("-k", type=int, help="How many sources to send: passages (default 6) or whole notes (default 4).")
     p.add_argument("--unit", choices=["auto", "passage", "note"], default="auto",
                    help="Send passages (sections of notes) or whole notes. auto = passages when the index has them.")
     p.add_argument("--per-note", type=int, default=4, help="Most passages taken from any one note (default 4).")
+    p.add_argument("--no-spread", action="store_true",
+                   help="Take passages strictly in rank order instead of one-per-note first.")
     p.add_argument("--no-links", action="store_true", help="Do not add notes linked to the matches.")
     p.add_argument("--max-chars", type=int, default=6000, help="Maximum characters sent per note (default 6000).")
     p.add_argument("--model", help="Override GEMINI_MODEL from .env (the ANSWERING model).")
-    p.add_argument("--retrieval", choices=["keyword", "semantic", "hybrid", "hybrid-top2", "hybrid-title"],
-                   default="keyword",
-                   help="How sources are found. semantic/hybrid need vectors: run `semantic build` first. "
-                        "hybrid-title (passages only) also moves a note named in the question to the front.")
+    p.add_argument("--retrieval", choices=["auto", "keyword", "semantic", "hybrid", "hybrid-top2", "hybrid-title"],
+                   default="auto",
+                   help="How sources are found. auto (default) = hybrid-title on passages, the best so far; it needs "
+                        "Ollama running and vectors built (python -m gemini_note_review.sync). "
+                        "keyword needs neither.")
     p.add_argument("--embedder", choices=["ollama", "gemini"], default="ollama",
                    help="Embedding backend for hybrid/semantic (default: ollama, i.e. bge-m3).")
     p.add_argument("--embed-model", help="Embedding model name (default: bge-m3 / gemini-embedding-001).")
@@ -241,15 +266,25 @@ def main() -> None:
     con = open_db(db)
 
     try:
-        from .passages import build_gatherer
-        gather_fn, why, unit, _ = build_gatherer(con, db, args.unit, args.retrieval, args.embedder,
-                                                 args.embed_model, args.cache, per_note=args.per_note)
+        from .passages import build_gatherer, default_retrieval, resolve_unit
+        retrieval = args.retrieval
+        if retrieval == "auto":
+            retrieval = default_retrieval(resolve_unit(con, args.unit))
+        gather_fn, why, unit, _ = build_gatherer(con, db, args.unit, retrieval, args.embedder,
+                                                 args.embed_model, args.cache, per_note=args.per_note,
+                                                 spread=not args.no_spread)
     except (RuntimeError, ValueError) as exc:
         raise SystemExit(f"Setup failed: {exc}") from exc
+    gather_fn = guard_retrieval(gather_fn)
     k = args.k or (6 if unit == "passage" else 4)
+    hint = "\nStart Ollama (the vectors need it to read your question), or add --retrieval keyword."
 
     if args.dry_run:
-        sources = gather_fn(con, args.question, k, not args.no_links, args.max_chars)
+        try:
+            sources = gather_fn(con, args.question, k, not args.no_links, args.max_chars)
+        except RetrievalError as exc:
+            raise SystemExit(f"Retrieval failed: {exc}{hint}") from exc
+        print(f"Retrieval: {why}")
         print(f"Search query used: {question_to_query(args.question)!r}")
         if not sources:
             print("No notes matched. Nothing would be sent.")
@@ -268,8 +303,11 @@ def main() -> None:
     except Exception as exc:
         raise SystemExit(f"Setup failed: {exc}") from exc
 
+    print(f"Retrieval: {why}", file=sys.stderr)
     try:
         r = ask(con, args.question, answerer, k, not args.no_links, args.max_chars, gather_fn=gather_fn)
+    except RetrievalError as exc:
+        raise SystemExit(f"Retrieval failed: {exc}{hint}") from exc
     except Exception as exc:
         raise SystemExit(f"Gemini call failed: {type(exc).__name__}: {exc}") from exc
     print_result(r)

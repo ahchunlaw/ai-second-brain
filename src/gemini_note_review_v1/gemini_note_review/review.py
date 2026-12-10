@@ -34,7 +34,7 @@ def print_analysis(relative_path: str, result: dict[str, Any], current: str | No
 
 
 def append_audit(log_path: Path, relative_path: str, result: dict[str, Any],
-                 decision: str, final_path: str | None = None) -> None:
+                 decision: str, final_path: str | None = None, extra: dict[str, Any] | None = None) -> None:
     log_path.parent.mkdir(parents=True, exist_ok=True)
     record = {
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
@@ -43,6 +43,8 @@ def append_audit(log_path: Path, relative_path: str, result: dict[str, Any],
         "decision": decision,
         "final_path": final_path,
     }
+    if extra:
+        record.update(extra)
     with log_path.open("a", encoding="utf-8") as f:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
 

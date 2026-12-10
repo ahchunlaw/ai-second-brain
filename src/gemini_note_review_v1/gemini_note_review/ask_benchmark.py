@@ -234,6 +234,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--unit", choices=["auto", "passage", "note"], default="auto",
                    help="Send passages or whole notes (auto = passages when the index has them).")
     p.add_argument("--per-note", type=int, default=4, help="Most passages from any one note (default 4).")
+    p.add_argument("--no-spread", action="store_true",
+                   help="Take passages strictly in rank order instead of one-per-note first.")
     p.add_argument("--embedder", choices=["ollama", "gemini"], default="ollama")
     p.add_argument("--embed-model", help="Embedding model name (default bge-m3).")
     p.add_argument("--vectors", type=Path, help="Vector cache file (default: embeddings.sqlite beside the index).")
@@ -264,7 +266,8 @@ def main() -> None:
         resolve_sources(con, questions)
         from .passages import build_gatherer
         gather_fn, why, unit, _ = build_gatherer(con, args.db, args.unit, args.retrieval, args.embedder,
-                                                 args.embed_model, args.vectors, ensure=True, per_note=args.per_note)
+                                                 args.embed_model, args.vectors, ensure=True, per_note=args.per_note,
+                                                 spread=not args.no_spread)
     except (ValueError, RuntimeError) as exc:
         raise SystemExit(f"Setup failed: {exc}") from exc
     k = args.k or (6 if unit == "passage" else 5)

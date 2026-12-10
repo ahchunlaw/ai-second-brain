@@ -8,14 +8,34 @@ the prompt all work on passages.
 - `ask` sends the best 6 passages (default), at most 4 from any one note, so one long note cannot crowd out others.
   This also fixes the `-k 1` problem: `-k` now counts passages, so 6 passages can come from 3 different notes.
 - Quotes are verified against the passage that was sent. A real sentence from elsewhere in the note, which the
-  model was not shown, is flagged.
+  model was not shown, is flagged. Markdown decoration (`**bold**`, bullets, backticks, `[[ ]]`) is ignored on
+  both sides, so a quote that drops the asterisks still verifies; changed words still fail.
 - **Title boost** (`hybrid-title`): if the question names a note ("Summarize my PL-900 note"), that note's
   passages go to the front: its opening passage first, then its best-matching ones.
+
+## Keep notes ABOUT this project out of the benchmark
+
+Notes that quote your benchmark questions (the journey and runbook notes) outrank your real notes for those
+same questions and can supply "evidence" for them. Leave them out of the index while benchmarking:
+
+```powershell
+python -m gemini_note_review.search_index --db $DB build --vault $VAULT --exclude "Second Brain Journey" --exclude "Second Brain Runbook"
+```
+
+`--exclude` takes a file name (with or without `.md`), a relative path, or a pattern such as `"Second Brain *"`;
+repeat it for several. The build prints what it left out. Remove the flags when you want the notes searchable.
+
+## Breadth first, then depth
+
+Passages are chosen one-per-note first (the best passage of every note, then each note's second best, and so
+on up to `--per-note`). A note with many matching passages cannot push out a short note with one. A note named
+in the question is the exception: its passages come first, up to `--per-note`. `--no-spread` restores plain
+rank order, for comparison.
 
 ## Do this once (rebuild, because the index gains a passages table)
 
 ```powershell
-python -m gemini_note_review.search_index --db "C:\Users\ASUS\Documents\ai-second-brain\second_brain_index\second_brain.db" build --vault "C:\Users\ASUS\Documents\KnowledgeBase"
+python -m gemini_note_review.search_index --db "C:\Users\ASUS\Documents\ai-second-brain\second_brain_index\second_brain.db" build --vault "C:\Users\ASUS\Documents\KnowledgeBase" --exclude "Second Brain Journey" --exclude "Second Brain Runbook"
 python -m gemini_note_review.semantic --db "C:\Users\ASUS\Documents\ai-second-brain\second_brain_index\second_brain.db" build
 ```
 
@@ -65,6 +85,7 @@ python -m gemini_note_review.ask "Summarize my PL-900 note" --db "<db>" --retrie
 | `--unit auto|passage|note` | passages when the index has them (default), or force whole notes |
 | `-k N` | sources sent (default 6 passages, or 4/5 whole notes) |
 | `--per-note N` | most passages from one note (default 4) |
+| `--no-spread` | rank order instead of one-per-note first |
 | `--retrieval hybrid-title` | passages only; the others behave as before |
 
 Chunk size (1,200), the merge floor (250) and the overlap (150) are constants at the top of `chunking.py`;

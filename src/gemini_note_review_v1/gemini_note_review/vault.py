@@ -61,6 +61,12 @@ def destination_for(vault: Path, category: str) -> Path:
     return folders.get(category, vault / category)
 
 
+def default_output_dir(vault: Path) -> Path:
+    """Where logs and session summaries go: beside the vault, never inside it."""
+    vault = vault.resolve()
+    return vault.parent / f"{vault.name}_gemini_review"
+
+
 def safe_move(note_path: Path, destination_dir: Path) -> Path:
     """Move a note without overwriting; return final path."""
     destination_dir.mkdir(parents=True, exist_ok=True)

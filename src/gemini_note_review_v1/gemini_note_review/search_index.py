@@ -19,6 +19,7 @@ than 3 characters cannot use the index, so those terms fall back to a plain scan
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import hashlib
 import json
 import os
@@ -31,9 +32,15 @@ from pathlib import Path
 from typing import Any
 
 from .chunking import MIN_CHARS, OVERLAP, TARGET, chunk_note
+from .config import default_db, default_vault
 from .vault import current_category, discover_notes, read_note
 
 DEFAULT_DB = Path("index/second_brain.db")
+
+
+def db_default() -> Path:
+    """The daily-use index: SECOND_BRAIN_DB from .env, else index/second_brain.db."""
+    return default_db() or DEFAULT_DB
 
 # ---------------------------------------------------------------- parsing helpers
 FENCE_RE = re.compile(r"```.*?```|~~~.*?~~~", re.S)
@@ -125,7 +132,17 @@ CREATE VIRTUAL TABLE chunks_fts USING fts5(title, heading, body, tokenize='trigr
 """
 
 
-def build_index(vault: Path, db_path: Path) -> dict[str, int]:
+def is_excluded(rel: str, patterns: list[str]) -> bool:
+    """Match a note against --exclude patterns: file name, name without .md, or relative path
+    (with or without .md). Case-insensitive; * and ? work."""
+    rel_l = nfc(rel).casefold()
+    names = {rel_l, rel_l[:-3] if rel_l.endswith(".md") else rel_l}
+    base = rel_l.rsplit("/", 1)[-1]
+    names |= {base, base[:-3] if base.endswith(".md") else base}
+    return any(fnmatch.fnmatchcase(n, nfc(p).casefold()) for p in patterns for n in names)
+
+
+def build_index(vault: Path, db_path: Path, exclude: list[str] | None = None) -> dict[str, Any]:
     vault = vault.resolve()
     db_path = db_path.resolve()
     if db_path == vault or vault in db_path.parents:
@@ -144,7 +161,11 @@ def build_index(vault: Path, db_path: Path) -> dict[str, int]:
                 f"This Python's SQLite ({sqlite3.sqlite_version}) lacks FTS5 trigram support "
                 f"(needs 3.34+ with FTS5): {exc}") from exc
 
-        paths = discover_notes(vault)
+        all_paths = discover_notes(vault)
+        patterns = list(exclude or [])
+        skipped = [p.relative_to(vault).as_posix() for p in all_paths
+                   if patterns and is_excluded(p.relative_to(vault).as_posix(), patterns)]
+        paths = [p for p in all_paths if p.relative_to(vault).as_posix() not in set(skipped)]
         parsed = []
         for nid, path in enumerate(paths, start=1):
             text = nfc(read_note(path))
@@ -197,6 +218,7 @@ def build_index(vault: Path, db_path: Path) -> dict[str, int]:
 
         con.execute("INSERT INTO meta VALUES ('vault', ?)", (str(vault),))
         con.execute("INSERT INTO meta VALUES ('built_at', ?)", (datetime.now().isoformat(timespec="seconds"),))
+        con.execute("INSERT INTO meta VALUES ('excluded', ?)", (json.dumps(skipped, ensure_ascii=False),))
         con.execute("INSERT INTO meta VALUES ('chunking', ?)", (f"target={TARGET} min={MIN_CHARS} overlap={OVERLAP}",))
         con.commit()
     except Exception:
@@ -205,7 +227,8 @@ def build_index(vault: Path, db_path: Path) -> dict[str, int]:
         raise
     con.close()
     os.replace(tmp, db_path)  # swap in only when the whole build succeeded
-    return {"notes": len(parsed), "links": n_links, "problem_links": n_broken, "passages": n_chunks}
+    return {"notes": len(parsed), "links": n_links, "problem_links": n_broken, "passages": n_chunks,
+            "excluded": skipped}
 
 
 # ---------------------------------------------------------------- search
@@ -371,10 +394,16 @@ def open_db(path: Path) -> sqlite3.Connection:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="search_index", description="Keyword + link index for the Obsidian vault.")
-    p.add_argument("--db", type=Path, default=DEFAULT_DB, help=f"Database file (default: {DEFAULT_DB}). Must be outside the vault.")
+    p.add_argument("--db", type=Path, default=db_default(),
+                   help="Database file (default: SECOND_BRAIN_DB from .env, else index/second_brain.db). "
+                        "Must be outside the vault.")
     sub = p.add_subparsers(dest="cmd", required=True)
     b = sub.add_parser("build", help="(Re)build the index from the vault.")
-    b.add_argument("--vault", required=True, type=Path)
+    b.add_argument("--vault", type=Path, default=default_vault(),
+                   help="Your Obsidian vault (default: SECOND_BRAIN_VAULT from .env).")
+    b.add_argument("--exclude", action="append", default=[], metavar="NOTE",
+                   help="Leave a note out of the index (file name, path or pattern such as 'Second Brain *'). "
+                        "Repeat for several. Use it to keep notes ABOUT this project out of the benchmark.")
     s = sub.add_parser("search", help="Search the notes.")
     s.add_argument("query")
     s.add_argument("--limit", type=int, default=5)
@@ -393,12 +422,18 @@ def main() -> None:
     db = args.db.expanduser()
 
     if args.cmd == "build":
+        if args.vault is None:
+            raise SystemExit("Give --vault, or set SECOND_BRAIN_VAULT in .env.")
         try:
-            r = build_index(args.vault.expanduser(), db)
+            r = build_index(args.vault.expanduser(), db, args.exclude)
         except Exception as exc:
             raise SystemExit(f"Build failed: {exc}") from exc
         print(f"Indexed {r['notes']} notes in {r['passages']} passages, {r['links']} links "
               f"({r['problem_links']} broken or ambiguous).")
+        if r["excluded"]:
+            print(f"Excluded {len(r['excluded'])} note(s): " + ", ".join(r["excluded"]))
+        elif args.exclude:
+            print("Warning: --exclude matched no note. Check the spelling.")
         print(f"Database: {db.resolve()}  (contains your note text; keep it out of GitHub)")
         if r["links"] == 0:
             print("No [[wiki-links]] found yet, so link expansion has nothing to use.")
