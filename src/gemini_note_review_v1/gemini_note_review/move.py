@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import default_vault
+from .reindex import note_moved
 from .review import append_audit
 from .vault import default_output_dir, destination_for, discover_notes, safe_move
 
@@ -107,6 +108,7 @@ def move_note(vault: Path, output: Path, query: str, category: str, subfolder: s
         final = safe_move(note, dest_dir)
     except FileExistsError as exc:
         raise MoveError(str(exc)) from exc
+    note_moved(vault, from_rel, final)
     append_audit(log_path, from_rel, {}, "manual_move", str(final), extra={
         "session": f"manual-{datetime.now().strftime('%Y%m%d-%H%M%S')}", "mode": "manual", "from_path": from_rel,
         "to_category": category, "ai_category": ai.get("para_category"), "ai_confidence": ai.get("confidence")})
@@ -149,6 +151,10 @@ def undo_session(vault: Path, output: Path, spec: str, dry_run: bool = False) ->
         else:
             dst.parent.mkdir(parents=True, exist_ok=True)
             src.rename(dst)
+            try:
+                note_moved(vault, src.resolve().relative_to(vault.resolve()).as_posix(), dst)
+            except ValueError:
+                pass  # moved from outside the vault: nothing to refresh
             append_audit(log_path, rec["from_path"], {}, "undone", str(dst), extra={
                 "session": f"undo-{datetime.now().strftime('%Y%m%d-%H%M%S')}", "mode": "undo", "undid": sid})
             restored.append(rec["from_path"])

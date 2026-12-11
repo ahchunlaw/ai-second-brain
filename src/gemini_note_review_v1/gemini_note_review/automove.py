@@ -18,6 +18,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
+from .reindex import note_moved
 from .review import append_audit
 from .vault import current_category, destination_for, read_note, safe_move
 
@@ -73,6 +74,7 @@ def process_note(vault: Path, note_path: Path, result: dict[str, Any], log_path:
         append_audit(log_path, rel, result, f"move_failed: {type(exc).__name__}: {exc}", extra=extra)
         return entry
     entry.update(action="moved", to=final.relative_to(vault).as_posix())
+    note_moved(vault, rel, final)
     append_audit(log_path, rel, result, "auto_moved", str(final), extra=extra)
     return entry
 

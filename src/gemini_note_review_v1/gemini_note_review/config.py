@@ -33,6 +33,11 @@ def default_vault() -> Path | None:
     return _env_path("SECOND_BRAIN_VAULT")
 
 
+def default_guidelines() -> Path | None:
+    """SECOND_BRAIN_GUIDELINES from .env: your Persona.md (needed by the bot's /file)."""
+    return _env_path("SECOND_BRAIN_GUIDELINES")
+
+
 def read_guidelines(path: Path) -> str:
     if not path.is_file():
         raise FileNotFoundError(f"Guidelines file not found: {path}")
