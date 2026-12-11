@@ -1,28 +1,31 @@
-# Python
-__pycache__/
-*.py[cod]
-.venv/
-venv/
-
-# Environment variables and secrets
+# secrets
 .env
 .env.*
 !.env.example
 
-# Personal data
-data/*
-!data/.gitkeep
-/second_brain_index
+# environments and caches
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+build/
+dist/
 
-# Generated analysis
-reports/
-output/
-benchmark/
-
-# IDE
-.vscode/
-.idea/
-
-# OS
-.DS_Store
-Thumbs.db
+# derived data and personal data: these contain note text or Gemini summaries of it
+second_brain_index/
+*.db
+*.sqlite
+*.jsonl
+benchmark/cache/
+benchmark/ask_cache/
+benchmark/results/
+benchmark/ask_results/
+benchmark/retrieval_results/
+benchmark/dataset.json
+benchmark/ask_dataset.json
+corrections.json
+Persona.md
+*_gemini_review/
+*_analysis/

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "gemini-note-review"
 version = "0.1.0"
-description = "One-note-at-a-time Gemini analysis and human-approved PARA filing for Obsidian"
+description = "Personal AI second brain for an Obsidian vault: PARA filing, hybrid retrieval, cited answers, Telegram bot"
 requires-python = ">=3.10"
 dependencies = [
     "google-genai>=1.0.0,<3.0.0",
@@ -21,6 +21,8 @@ gemini-note-benchmark = "gemini_note_review.benchmark:main"
 brain-sync = "gemini_note_review.sync:main"
 brain-ask = "gemini_note_review.ask:main"
 brain-move = "gemini_note_review.move:main"
+brain-gather = "gemini_note_review.gather:main"
+brain-bot = "gemini_note_review.telegram_capture:main"
 
 [tool.setuptools.packages.find]
 where = ["."]

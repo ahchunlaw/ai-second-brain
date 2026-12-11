@@ -109,10 +109,42 @@ def test_source_order_groups_notes_in_reading_order(env):
     assert ords == sorted(ords) and [s["n"] for s in sources] == list(range(1, len(sources) + 1))
 
 
-def test_diversify_caps_one_note():
+def test_diversify_caps_one_note_in_rank_order_without_spread():
     hits = [{"id": i, "note_id": 1} for i in range(6)] + [{"id": 10, "note_id": 2}, {"id": 11, "note_id": 3}]
-    got = ps.diversify(hits, 5, per_note=2)
-    assert [h["id"] for h in got] == [0, 1, 10, 11] and ps.diversify(hits, 3, per_note=2)[2]["id"] == 10
+    got = ps.diversify(hits, 5, per_note=2, spread=False)
+    assert [h["id"] for h in got] == [0, 1, 10, 11]
+
+
+def test_spread_takes_one_passage_per_note_before_second_passages():
+    # a note with many strong passages must not push out short notes ranked just below it
+    hits = [{"id": i, "note_id": 1} for i in range(5)] + [{"id": 10, "note_id": 2}, {"id": 11, "note_id": 3}]
+    assert [h["id"] for h in ps.diversify(hits, 3, per_note=4)] == [0, 10, 11]
+    assert [h["id"] for h in ps.diversify(hits, 5, per_note=4)] == [0, 10, 11, 1, 2]
+    assert len(ps.diversify(hits, 20, per_note=2)) == 4                 # cap still holds when k is large
+
+
+def test_named_note_keeps_depth_even_with_spread():
+    hits = ([{"id": i, "note_id": 1, "via_title": True} for i in range(4)] +
+            [{"id": 10, "note_id": 2}, {"id": 11, "note_id": 3}, {"id": 12, "note_id": 4}])
+    got = ps.diversify(hits, 6, per_note=3)
+    assert [h["id"] for h in got] == [0, 1, 2, 10, 11, 12]
+
+
+def test_short_note_is_not_crowded_out_by_two_chatty_notes(env):
+    """The 'What should I watch next?' failure: two notes with many matching passages took 5 of 6 slots."""
+    for name in ("Chatty A", "Chatty B"):
+        sections = "\n\n".join(f"## Part {i}\n" + "Watch what should I watch next? " * 25 for i in range(5))
+        (env.v / "Inbox" / f"{name}.md").write_text(f"# {name}\n{sections}", encoding="utf-8")
+    si.build_index(env.v, env.db)
+    con = sqlite3.connect(env.db)
+    # ranked: the chatty notes' passages first, the right short note just below them (as in the real run)
+    rank = lambda c, q, k: ps.search_chunks(c, "watch", k) + ps.search_chunks(c, "anime", k)  # noqa: E731
+    spread = ps.gather_passages(con, "What should I watch next?", k=6, with_links=False, rank_fn=rank)
+    plain = ps.gather_passages(con, "What should I watch next?", k=6, with_links=False, rank_fn=rank, spread=False)
+    assert "Entertainment" in {s["title"] for s in spread}
+    assert {s["title"] for s in plain} <= {"Chatty A", "Chatty B", "Entertainment"} and \
+        sum(s["title"].startswith("Chatty") for s in plain) >= 5
+    con.close()
 
 
 # ------------------------------------------------------------------ naming a note
@@ -215,7 +247,7 @@ def test_prompt_marks_section_only_for_passages():
 
 
 def test_ask_dry_run_lists_passages(env, monkeypatch, capsys):
-    monkeypatch.setattr(sys, "argv", ["ask", "score 812", "--db", str(env.db), "--dry-run", "-k", "2"])
+    monkeypatch.setattr(sys, "argv", ["ask", "score 812", "--db", str(env.db), "--dry-run", "-k", "2", "--retrieval", "keyword"])
     ak.main()
     out = capsys.readouterr().out
     assert "PL-900 > Results" in out and "No API call was made" in out and "truncated" not in out
@@ -230,7 +262,7 @@ def test_ask_dry_run_on_old_index_still_works(env, tmp_path, monkeypatch, capsys
         dst.execute(f"DROP TABLE {t}")
     dst.commit()
     dst.close()
-    monkeypatch.setattr(sys, "argv", ["ask", "anime", "--db", str(old), "--dry-run"])
+    monkeypatch.setattr(sys, "argv", ["ask", "anime", "--db", str(old), "--dry-run", "--retrieval", "keyword"])
     ak.main()
     assert "Entertainment" in capsys.readouterr().out
 
@@ -256,3 +288,52 @@ def test_retrieval_benchmark_scores_passage_strategies(env):
                                       "passage hybrid-title": ps.note_view(rankers["hybrid-title"])})
     assert res["strategies"]["passage hybrid-title"]["hit"][1] == 1.0
     assert res["strategies"]["passage hybrid-title"]["mrr"] >= res["strategies"]["passage hybrid-top2"]["mrr"]
+
+
+# ------------------------------------------------------------------ excluding notes from the index
+def test_exclude_keeps_notes_out_of_every_table(env):
+    r = si.build_index(env.v, env.db, exclude=["fyp *", "inbox/monte carlo.md"])
+    assert sorted(r["excluded"]) == ["Inbox/FYP Takeaways.md", "Inbox/Monte Carlo.md"]
+    con = sqlite3.connect(env.db)
+    titles = {t for (t,) in con.execute("SELECT title FROM notes")}
+    assert "FYP Takeaways" not in titles and "Monte Carlo" not in titles and "Monte Carlo Simulation Plan" in titles
+    assert con.execute("SELECT COUNT(*) FROM chunks c LEFT JOIN notes n ON n.id=c.note_id WHERE n.id IS NULL").fetchone()[0] == 0
+    assert si.search(con, "takeaway")["hits"] == [] and ps.search_chunks(con, "takeaway") == []
+    assert con.execute("SELECT value FROM meta WHERE key='excluded'").fetchone()[0].count("FYP") == 1
+    con.close()
+
+
+def test_exclude_matches_by_name_without_extension_and_ignores_case():
+    assert si.is_excluded("Inbox/Second Brain Journey.md", ["second brain journey"])
+    assert si.is_excluded("Inbox/Second Brain Journey.md", ["Second Brain *"])
+    assert si.is_excluded("Inbox/Second Brain Journey.md", ["inbox/second brain journey.md"])
+    assert not si.is_excluded("Inbox/Second Brain Journey.md", ["Journey"])
+
+
+def test_exclude_cli_reports_what_was_left_out(env, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["si", "--db", str(tmp_path / "x.sqlite"), "build", "--vault", str(env.v),
+                                      "--exclude", "FYP Takeaways", "--exclude", "nothing like this"])
+    si.main()
+    out = capsys.readouterr().out
+    assert "Excluded 1 note(s): Inbox/FYP Takeaways.md" in out
+
+
+# ------------------------------------------------------------------ citation check ignores markdown decoration
+def test_markdown_decoration_does_not_fail_a_real_quote():
+    src = [{"n": 1, "path": "j.md", "title": "J", "text":
+            "**Diagnosing the PL-900 failure.** My first suspicion was clutter (5 notes sent).\n"
+            "- **Social Media Investigation:** Leverage tools like `whopostedwhat.com` for [[Facebook]].\n"
+            "1. Ordered item with ==highlight=="}]
+    result = {"citations": [
+        {"source": 1, "quote": "Diagnosing the PL-900 failure. My first suspicion was clutter (5 notes sent)."},
+        {"source": 1, "quote": "Social Media Investigation: Leverage tools like whopostedwhat.com for Facebook."},
+        {"source": 1, "quote": "**Diagnosing the PL-900 failure.** My first"},
+        {"source": 1, "quote": "Ordered item with highlight"}]}
+    assert all(c["verified"] for c in ak.verify_citations(result, src))
+
+
+def test_changed_words_still_fail_the_citation_check():
+    src = [{"n": 1, "path": "j.md", "title": "J", "text": "**I passed** the exam with a score of 812."}]
+    bad = {"citations": [{"source": 1, "quote": "I passed the exam with a score of 821."},
+                         {"source": 1, "quote": "I failed the exam with a score of 812."}]}
+    assert not any(c["verified"] for c in ak.verify_citations(bad, src))

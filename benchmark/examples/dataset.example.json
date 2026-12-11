@@ -1,0 +1,6 @@
+[
+  {"note": "Example Archived Project.md", "expected_category": "Archives", "reasoning": "The effort it belongs to is finished.", "split": "dev"},
+  {"note": "Example Active Project.md", "expected_category": "Projects", "reasoning": "Listed as active in the Status Register.", "split": "dev"},
+  {"note": "Example Reference.md", "expected_category": "Resources", "also_acceptable": ["Areas"], "reasoning": "General reference material.", "split": "dev"},
+  {"note": "Example Scrap.md", "expected_category": "Inbox", "reasoning": "A fragment with no clear purpose.", "split": "holdout"}
+]

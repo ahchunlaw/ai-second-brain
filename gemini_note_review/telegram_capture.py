@@ -50,10 +50,31 @@ def save_note(inbox: Path, text: str, now: datetime | None = None) -> Path:
     return path
 
 
-def handle_update(update: dict, inbox: Path, allowed: set[int], reply, router=None) -> None:
-    """Process one Telegram update. reply(chat_id, text) sends a message.
+def _send(reply, chat_id, answer) -> None:
+    from .bot_commands import as_replies
+    for r in as_replies(answer):
+        if r.buttons:
+            reply(chat_id, r.text, r.buttons)
+        else:
+            reply(chat_id, r.text)
 
-    router(text, say) may answer a command or question (see bot_commands.route); None means capture."""
+
+def handle_update(update: dict, inbox: Path, allowed: set[int], reply, router=None, on_button=None,
+                  ack=lambda _id: None) -> None:
+    """Process one Telegram update. reply(chat_id, text[, buttons]) sends a message.
+
+    router(text, say) may answer a command or question (see bot_commands.route); None means capture.
+    on_button(data, say) answers a tap on an inline button."""
+    cb = update.get("callback_query")
+    if cb:
+        chat_id = (cb.get("message") or {}).get("chat", {}).get("id")
+        try:
+            ack(cb["id"])
+        except Exception:
+            pass
+        if allowed and chat_id in allowed and on_button is not None:
+            _send(reply, chat_id, on_button(cb.get("data", ""), lambda m: reply(chat_id, m)))
+        return
     msg = update.get("message") or update.get("edited_message")
     if not msg:
         return
@@ -67,10 +88,10 @@ def handle_update(update: dict, inbox: Path, allowed: set[int], reply, router=No
         return
     if router is not None:
         answer = router(text, lambda m: reply(chat_id, m))
-        if answer is not None and answer.startswith("__save__:"):
+        if isinstance(answer, str) and answer.startswith("__save__:"):
             text, answer = answer[len("__save__:"):], None
         elif answer is not None:
-            reply(chat_id, answer)
+            _send(reply, chat_id, answer)
             return
     elif text.strip() in ("/start", "/help"):
         reply(chat_id, "Send me any text and it is saved to your vault Inbox.")
@@ -89,16 +110,32 @@ def _call(token: str, method: str, params: dict, timeout: int):
         return json.loads(r.read().decode("utf-8"))
 
 
-def run(token: str, vault: Path, allowed: set[int], poll: int = 30, call=_call, router=None) -> None:
+def run(token: str, vault: Path, allowed: set[int], poll: int = 30, call=_call, router=None,
+        on_button=None, commands=None) -> None:
     inbox = vault / "Inbox"
 
-    def reply(chat_id, text):
+    def reply(chat_id, text, buttons=None):
         from .bot_commands import split_message
-        for part in split_message(text):
+        parts = split_message(text)
+        for i, part in enumerate(parts):
+            params = {"chat_id": chat_id, "text": part}
+            if buttons and i == len(parts) - 1:
+                params["reply_markup"] = json.dumps({"inline_keyboard": [
+                    [{"text": label, "callback_data": data} for label, data in row] for row in buttons]})
             try:
-                call(token, "sendMessage", {"chat_id": chat_id, "text": part}, 15)
+                call(token, "sendMessage", params, 15)
             except Exception as e:  # a failed confirmation must not lose the note
                 print(f"(could not send reply: {e})")
+
+    def ack(callback_id):
+        call(token, "answerCallbackQuery", {"callback_query_id": callback_id}, 15)
+
+    if commands:  # the menu shown when you type "/" (a failure here is not fatal)
+        try:
+            call(token, "setMyCommands", {"commands": json.dumps(
+                [{"command": c, "description": d} for c, d in commands])}, 15)
+        except Exception as e:
+            print(f"(could not set the command menu: {e})")
 
     offset = 0
     print(f"Listening. Saving to {inbox}. Ctrl+C to stop.")
@@ -119,7 +156,7 @@ def run(token: str, vault: Path, allowed: set[int], poll: int = 30, call=_call, 
             continue
         for upd in res.get("result", []):
             try:
-                handle_update(upd, inbox, allowed, reply, router)
+                handle_update(upd, inbox, allowed, reply, router, on_button, ack)
             except Exception as e:
                 print(f"Failed to handle update {upd.get('update_id')}: {e}")
             offset = upd["update_id"] + 1
@@ -141,11 +178,12 @@ def main(argv=None) -> int:
     allowed = {int(x) for x in re.findall(r"-?\d+", raw)}
     if not allowed:
         print("TELEGRAM_ALLOWED_CHAT_ID not set: setup mode (nothing will be saved).")
-    from .bot_commands import Brain, route
+    from .bot_commands import BOT_COMMANDS, Brain, route, route_button
     from .config import default_db, default_guidelines
     brain = Brain(vault, default_db(), default_guidelines())
     try:
-        run(token, vault, allowed, router=lambda text, say: route(text, brain, say))
+        run(token, vault, allowed, router=lambda text, say: route(text, brain, say),
+            on_button=lambda data, say: route_button(data, brain, say), commands=BOT_COMMANDS)
     except KeyboardInterrupt:
         print("\nStopped.")
     return 0

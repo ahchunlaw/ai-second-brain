@@ -1,2 +1,0 @@
-[console_scripts]
-gemini-note-review = gemini_note_review.cli:main

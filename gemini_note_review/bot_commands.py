@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import sqlite3
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
@@ -30,6 +31,37 @@ HELP = """Send text to save it to your Inbox. End it with ? to ask your notes.
 
 SLOW = {"ask", "file", "sync", "project"}
 LIMIT = 4000
+
+BOT_COMMANDS = [("ask", "Ask your notes a question"), ("save", "Save text that ends in ?"),
+                ("file", "File Inbox notes (plan = preview)"), ("review", "Notes waiting, with buttons"),
+                ("move", "Move a note: /move <note> <category>"), ("undo", "Undo the last filing"),
+                ("project", "Find notes for a new project"), ("sync", "Update the search index"),
+                ("status", "What is waiting, is Ollama up"), ("help", "List the commands")]
+
+CATEGORIES = {"P": "Projects", "A": "Areas", "R": "Resources", "X": "Archives"}
+LETTER = {v: k for k, v in CATEGORIES.items()}
+
+
+@dataclass
+class Reply:
+    """A message, optionally with rows of inline buttons: [[(label, callback_data), ...], ...]."""
+    text: str
+    buttons: list[list[tuple[str, str]]] = field(default_factory=list)
+
+
+def as_replies(answer: Any) -> list[Reply]:
+    """Normalise whatever a command returned (text, a Reply, or a list of them) into Replies."""
+    if answer is None:
+        return []
+    if isinstance(answer, Reply):
+        return [answer]
+    if isinstance(answer, str):
+        return [Reply(answer)]
+    return [r for item in answer for r in as_replies(item)]
+
+
+def flatten_text(answer: Any) -> str:
+    return "\n".join(r.text for r in as_replies(answer))
 
 
 def split_message(text: str, limit: int = LIMIT) -> list[str]:
@@ -100,6 +132,27 @@ def route(text: str, brain: Any, say: Callable[[str], None] = lambda _t: None) -
     return None
 
 
+def route_button(data: str, brain: Any, say: Callable[[str], None] = lambda _t: None) -> Any:
+    """Handle a tap on an inline button. Data is 'undo', 'file', or 'mv|<key>|<P|A|R|X>'."""
+    try:
+        if data == "undo":
+            return brain.undo()
+        if data == "file":
+            say("Working on it...")
+            return brain.file("auto", 10)
+        kind, _, rest = data.partition("|")
+        if kind == "mv":
+            key, _, letter = rest.partition("|")
+            category = CATEGORIES.get(letter)
+            path = brain.picks.get(key)
+            if not category or not path:
+                return "That list has expired. Send /review or /project again."
+            return brain.move_path(path, category)
+        return "Unknown button."
+    except Exception as exc:
+        return f"Button failed: {type(exc).__name__}: {exc}"
+
+
 class Brain:
     """The real commands. analyzer/answerer/embedder_check are injectable for tests."""
 
@@ -112,6 +165,16 @@ class Brain:
         self.output = output or default_output_dir(self.vault)
         self._analyzer, self._answerer = analyzer, answerer
         self._embedder_check, self._gatherer = embedder_check, gatherer
+        self.picks: dict[str, str] = {}   # short key -> note path, so a button can name a note (64-byte limit)
+        self._pick_n = 0
+
+    def remember(self, rel_path: str) -> str:
+        self._pick_n += 1
+        key = f"k{self._pick_n}"
+        self.picks[key] = rel_path
+        while len(self.picks) > 300:
+            self.picks.pop(next(iter(self.picks)))
+        return key
 
     # -- helpers
     def _need_db(self) -> Path:
@@ -181,8 +244,12 @@ class Brain:
                 if mode == "plan" else
                 f"Filed {n('moved')}, left {n('stayed')} in Inbox, {n('failed')} failed.")
         tail = f"\n{len(unfiled) - len(selected)} more waiting; send /file again." if len(unfiled) > len(selected) else ""
-        undo = "\nUndo with /undo." if n("moved") else ""
-        return head + "\n" + "\n".join(_one_line(e).strip() for e in entries) + tail + undo
+        text = head + "\n" + "\n".join(_one_line(e).strip() for e in entries) + tail
+        if n("moved"):
+            return Reply(text, [[("Undo this filing", "undo")]])
+        if mode == "plan" and n("would_move"):
+            return Reply(text, [[("File them now", "file")]])
+        return text
 
     def review(self) -> str:
         records = read_log(self.output / "review_log.jsonl")
@@ -191,19 +258,24 @@ class Brain:
             ai = ai_view(records, self.vault, note)
             guess = (f"Gemini: {ai['para_category']} {float(ai.get('confidence', 0)):.0%}"
                      + (", unsure" if ai.get("needs_review") else "")) if ai else "not analysed yet"
-            rows.append(f"{note.stem}  ({guess})")
+            rows.append((note.relative_to(self.vault).as_posix(), f"{note.stem}  ({guess})"))
         if not rows:
             return "Nothing waiting. Every note is in a PARA folder."
-        shown = rows[:25]
-        more = f"\n...and {len(rows) - 25} more." if len(rows) > 25 else ""
-        return (f"{len(rows)} note(s) outside PARA:\n" + "\n".join(shown) + more
-                + "\n\nFile them with /file, or place one with /move <note> <category>.")
+        out: list[Any] = [f"{len(rows)} note(s) outside PARA. Tap a folder to move a note, or /file to let Gemini file them."]
+        for rel, label in rows[:8]:
+            key = self.remember(rel)
+            out.append(Reply(label, [[(c, f"mv|{key}|{LETTER[c]}") for c in CATEGORIES.values()]]))
+        if len(rows) > 8:
+            out.append(f"...and {len(rows) - 8} more. Move or file these first, then /review again.")
+        return out
 
     def move(self, arg: str) -> str:
         parsed = split_move_args(arg)
         if not parsed:
             return "Usage: /move <note name> <Projects|Areas|Resources|Archives|Inbox>"
-        note, category = parsed
+        return self.move_path(*parsed)
+
+    def move_path(self, note: str, category: str) -> str:
         try:
             r = move_note(self.vault, self.output, note, category)
         except MoveError as exc:
@@ -243,7 +315,13 @@ class Brain:
             sem = PassageSemanticIndex(con, open_cache(default_cache_path(db)), make_embedder("ollama", None))
             sem.rank(description[:500], 1)
             rank_fn = make_passage_rankers(sem, question_to_query)["hybrid-title"]
-            return render(find_candidates(con, description, rank_fn, 10, ("Projects",)), description)
+            cands = find_candidates(con, description, rank_fn, 10, ("Projects",))
+            text = render(cands, description)
+            if not cands:
+                return text
+            btns = [(f"-> {i}", f"mv|{self.remember(c['path'])}|P") for i, c in enumerate(cands, 1)]
+            return Reply(text + "\n\nTap a number to move that note to Projects.",
+                         [btns[i:i + 5] for i in range(0, len(btns), 5)])
         finally:
             con.close()
 

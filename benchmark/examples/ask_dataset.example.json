@@ -1,0 +1,5 @@
+[
+  {"q": "What did I write about <topic>?", "source": "Example Reference.md"},
+  {"q": "Something no note covers", "source": ""},
+  {"q": "Compare my notes on <A> and <B>", "sources": ["Example Reference.md", "Example Active Project.md"]}
+]

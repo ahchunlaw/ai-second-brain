@@ -125,3 +125,8 @@ def test_ambiguous_link(tmp_path):
     si.build_index(v, db)
     s = si.stats(sqlite3.connect(db))
     assert s["links_ambiguous"] >= 1
+
+
+def test_chinese_question_with_two_char_keyword(con):
+    assert titles(si.search(con, "什么是资产"))[:1] == ["富爸爸，穷爸爸 概要"]
+    assert si.search(con, "完全不相关的内容")["hits"] == []
