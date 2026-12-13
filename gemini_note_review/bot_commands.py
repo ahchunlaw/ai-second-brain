@@ -132,6 +132,29 @@ def route(text: str, brain: Any, say: Callable[[str], None] = lambda _t: None) -
     return None
 
 
+def startup(brain: Any, limit: int = 20, sleep: Callable[[float], None] = time.sleep,
+            tries: int = 6, wait: float = 20) -> list[Any]:
+    """What to do when the PC boots: file the confident Inbox notes, then sync the index.
+
+    Sync needs Ollama, which may still be starting, so it is retried a few times. Failures become
+    messages for the user; nothing here raises."""
+    out: list[Any] = ["PC is up. Filing the Inbox, then updating the index..."]
+    try:
+        out.append(brain.file("auto", limit))
+    except (Exception, SystemExit) as exc:
+        out.append(f"Filing failed: {type(exc).__name__}: {exc}")
+    for attempt in range(tries):
+        try:
+            out.append("Index: " + brain.sync())
+            break
+        except (Exception, SystemExit) as exc:
+            if attempt == tries - 1:
+                out.append(f"Sync failed after {tries} tries: {exc}\nIs Ollama running? Try /sync later.")
+            else:
+                sleep(wait)
+    return out
+
+
 def route_button(data: str, brain: Any, say: Callable[[str], None] = lambda _t: None) -> Any:
     """Handle a tap on an inline button. Data is 'undo', 'file', or 'mv|<key>|<P|A|R|X>'."""
     try:

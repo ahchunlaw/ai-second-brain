@@ -1,0 +1,18 @@
+# Copy to /etc/systemd/system/second-brain.service and replace YOURUSER and the paths.
+[Unit]
+Description=AI Second Brain: Telegram bot, startup filing and sync
+After=network-online.target ollama.service
+Wants=network-online.target ollama.service
+
+[Service]
+Type=simple
+User=YOURUSER
+WorkingDirectory=/home/YOURUSER/ai-second-brain
+ExecStart=/home/YOURUSER/ai-second-brain/.venv/bin/python -m gemini_note_review.telegram_capture --startup
+Restart=on-failure
+RestartSec=15
+# on shutdown systemd sends SIGTERM; give a running /file time to finish and write its summary
+TimeoutStopSec=90
+
+[Install]
+WantedBy=multi-user.target

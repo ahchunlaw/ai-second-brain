@@ -27,3 +27,6 @@ brain-bot = "gemini_note_review.telegram_capture:main"
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["gemini_note_review*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

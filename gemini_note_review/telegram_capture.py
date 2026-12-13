@@ -111,7 +111,7 @@ def _call(token: str, method: str, params: dict, timeout: int):
 
 
 def run(token: str, vault: Path, allowed: set[int], poll: int = 30, call=_call, router=None,
-        on_button=None, commands=None) -> None:
+        on_button=None, commands=None, on_start=None) -> None:
     inbox = vault / "Inbox"
 
     def reply(chat_id, text, buttons=None):
@@ -138,6 +138,7 @@ def run(token: str, vault: Path, allowed: set[int], poll: int = 30, call=_call, 
             print(f"(could not set the command menu: {e})")
 
     offset = 0
+    started = on_start is None
     print(f"Listening. Saving to {inbox}. Ctrl+C to stop.")
     while True:
         try:
@@ -160,11 +161,20 @@ def run(token: str, vault: Path, allowed: set[int], poll: int = 30, call=_call, 
             except Exception as e:
                 print(f"Failed to handle update {upd.get('update_id')}: {e}")
             offset = upd["update_id"] + 1
+        if not started:   # the backlog Telegram held while the PC was off is now in Inbox
+            started = True
+            try:
+                on_start(lambda answer: [_send(reply, cid, answer) for cid in sorted(allowed)])
+            except Exception as e:
+                print(f"Startup routine failed: {e}")
 
 
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--vault", type=Path, default=None)
+    p.add_argument("--startup", action="store_true",
+                   help="After starting, file the confident Inbox notes and sync, and report on Telegram.")
+    p.add_argument("--startup-limit", type=int, default=20, help="Most notes to file at startup (default 20).")
     args = p.parse_args(argv)
     from dotenv import load_dotenv
     load_dotenv()
@@ -178,12 +188,21 @@ def main(argv=None) -> int:
     allowed = {int(x) for x in re.findall(r"-?\d+", raw)}
     if not allowed:
         print("TELEGRAM_ALLOWED_CHAT_ID not set: setup mode (nothing will be saved).")
-    from .bot_commands import BOT_COMMANDS, Brain, route, route_button
+    import signal
+    from .bot_commands import BOT_COMMANDS, Brain, route, route_button, startup
+
+    def _terminate(signum, frame):   # systemd stops the service with SIGTERM: stop like Ctrl+C
+        raise KeyboardInterrupt
+    try:
+        signal.signal(signal.SIGTERM, _terminate)
+    except (ValueError, OSError):
+        pass
     from .config import default_db, default_guidelines
     brain = Brain(vault, default_db(), default_guidelines())
     try:
         run(token, vault, allowed, router=lambda text, say: route(text, brain, say),
-            on_button=lambda data, say: route_button(data, brain, say), commands=BOT_COMMANDS)
+            on_button=lambda data, say: route_button(data, brain, say), commands=BOT_COMMANDS,
+            on_start=(lambda notify: notify(startup(brain, args.startup_limit))) if args.startup else None)
     except KeyboardInterrupt:
         print("\nStopped.")
     return 0

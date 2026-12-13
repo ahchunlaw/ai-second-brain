@@ -222,3 +222,69 @@ def test_run_sets_menu_and_sends_inline_keyboard(tmp_path):
     assert "file" in menu["commands"]
     sent = [p for m, p in calls if m == "sendMessage"][0]
     assert '"callback_data": "mv|k1|P"' in sent["reply_markup"]
+
+
+# ---------------------------------------------------------------- startup routine
+class FakeBrain:
+    def __init__(self, file_result="Filed 2, left 1 in Inbox, 0 failed.", sync_fail=0, file_exc=None):
+        self.sync_fail, self.calls, self.file_result, self.file_exc = sync_fail, [], file_result, file_exc
+
+    def file(self, mode, limit):
+        self.calls.append(("file", mode, limit))
+        if self.file_exc:
+            raise self.file_exc
+        return self.file_result
+
+    def sync(self):
+        self.calls.append(("sync",))
+        if self.sync_fail > 0:
+            self.sync_fail -= 1
+            raise SystemExit("Ollama is not reachable")
+        return "2 new, 0 changed."
+
+
+def test_startup_files_then_syncs():
+    b = FakeBrain()
+    out = bc.flatten_text(bc.startup(b, 7, sleep=lambda s: None))
+    assert b.calls == [("file", "auto", 7), ("sync",)]
+    assert "Filed 2" in out and "Index: 2 new" in out
+
+
+def test_startup_retries_sync_until_ollama_is_up():
+    waits = []
+    b = FakeBrain(sync_fail=2)
+    out = bc.flatten_text(bc.startup(b, sleep=waits.append, tries=5, wait=9))
+    assert waits == [9, 9] and "Index: 2 new" in out
+
+
+def test_startup_reports_failures_and_never_raises():
+    b = FakeBrain(sync_fail=99, file_exc=RuntimeError("no network"))
+    out = bc.flatten_text(bc.startup(b, sleep=lambda s: None, tries=3))
+    assert "Filing failed: RuntimeError: no network" in out
+    assert "Sync failed after 3 tries" in out and "Ollama" in out
+
+
+def test_run_calls_on_start_once_after_the_backlog_and_notifies_allowed_chats(tmp_path):
+    from gemini_note_review import telegram_capture as tc
+    calls, started = [], []
+
+    def fake_call(token, method, params, timeout):
+        calls.append((method, params))
+        n = sum(1 for m, _ in calls if m == "getUpdates")
+        if method == "getUpdates":
+            if n == 1:
+                return {"result": [{"update_id": 1, "message": {"chat": {"id": 7}, "text": "queued while off"}}]}
+            if n == 2:
+                return {"result": []}
+            raise KeyboardInterrupt
+        return {}
+
+    def on_start(notify):
+        started.append((tmp_path / "Inbox" / "queued while off.md").exists())   # backlog captured first
+        notify("PC is up.")
+
+    with pytest.raises(KeyboardInterrupt):
+        tc.run("T", tmp_path, {7}, call=fake_call, on_start=on_start)
+    assert started == [True]
+    texts = [p["text"] for m, p in calls if m == "sendMessage"]
+    assert texts.count("PC is up.") == 1
