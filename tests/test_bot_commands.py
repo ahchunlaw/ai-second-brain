@@ -288,3 +288,34 @@ def test_run_calls_on_start_once_after_the_backlog_and_notifies_allowed_chats(tm
     assert started == [True]
     texts = [p["text"] for m, p in calls if m == "sendMessage"]
     assert texts.count("PC is up.") == 1
+
+
+# ---------------------------------------------------------------- rename
+def test_rename_resolves_a_title_clash(env):
+    v, brain = env
+    (v / "Resources" / "Sure.md").write_text("older note", encoding="utf-8")
+    bc.route("/file", brain, Spy())                       # clash: the Inbox one stays
+    assert (v / "Inbox" / "Sure.md").exists()
+    assert "give the path" in bc.route("/rename Sure > Other", brain, Spy())
+    assert "already exists" in bc.route("/rename Inbox/Sure > hmm", brain, Spy())
+    out = bc.route("/rename Inbox/Sure > Sure again.md", brain, Spy())
+    assert "Renamed:" in out and (v / "Inbox" / "Sure again.md").exists()
+    assert (v / "Resources" / "Sure.md").read_text(encoding="utf-8") == "older note"
+
+
+def test_rename_rejects_bad_input(env):
+    v, brain = env
+    assert "Usage" in bc.route("/rename Hmm", brain, Spy())
+    assert "Not renamed" in bc.route("/rename Hmm > ../escape", brain, Spy())
+    assert (v / "Inbox" / "Hmm.md").exists()
+
+
+def test_show_note(env):
+    v, brain = env
+    assert bc.route("/show Hmm", brain, Spy()) == "Inbox/Hmm.md\n\nhmm thing"
+    assert "No note named" in bc.route("/show Ghost", brain, Spy())
+    assert "Usage" in bc.route("/show", brain, Spy())
+    (v / "Areas" / "Hmm.md").write_text("x" * 9000, encoding="utf-8")
+    assert "give the path" in bc.route("/show Hmm", brain, Spy())
+    assert "[cut: 1000 more characters" in bc.route("/show Areas/Hmm", brain, Spy())
+    assert (v / "Inbox" / "Hmm.md").read_text(encoding="utf-8") == "hmm thing"

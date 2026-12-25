@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from .move import MoveError, ai_view, move_note, read_log, undo_session
+from .move import MoveError, ai_view, find_note, move_note, rename_note, read_log, undo_session
 from .vault import current_category, default_output_dir, discover_notes
 
 HELP = """Send text to save it to your Inbox. End it with ? to ask your notes.
@@ -24,6 +24,8 @@ HELP = """Send text to save it to your Inbox. End it with ? to ask your notes.
 /file [plan] [N]    file up to N Inbox notes (plan = show only)
 /review             Inbox notes waiting for you, with Gemini's guess
 /move <note> <cat>  e.g. /move Prompt Ideas Projects
+/rename <note> > <new name>
+/show <note>        read a note here
 /undo               undo the last automatic filing
 /project <text>     notes that could serve a new project
 /sync               update the search index (needs Ollama)
@@ -35,6 +37,8 @@ LIMIT = 4000
 BOT_COMMANDS = [("ask", "Ask your notes a question"), ("save", "Save text that ends in ?"),
                 ("file", "File Inbox notes (plan = preview)"), ("review", "Notes waiting, with buttons"),
                 ("move", "Move a note: /move <note> <category>"), ("undo", "Undo the last filing"),
+                ("rename", "Rename: /rename <note> > <new name>"),
+                ("show", "Read a note: /show <note>"),
                 ("project", "Find notes for a new project"), ("sync", "Update the search index"),
                 ("status", "What is waiting, is Ollama up"), ("help", "List the commands")]
 
@@ -112,7 +116,9 @@ def route(text: str, brain: Any, say: Callable[[str], None] = lambda _t: None) -
             return "Usage: /save <text>" if not arg else "__save__:" + arg
         handler = {"ask": lambda: brain.ask(arg), "file": lambda: brain.file(*parse_file_args(arg)),
                    "review": brain.review, "undo": brain.undo, "sync": brain.sync, "status": brain.status,
-                   "project": lambda: brain.project(arg), "move": lambda: brain.move(arg)}.get(head)
+                   "project": lambda: brain.project(arg), "move": lambda: brain.move(arg),
+                   "rename": lambda: brain.rename(arg),
+                   "show": lambda: brain.show(arg)}.get(head)
         if handler is None:
             return f"Unknown command /{head}.\n\n{HELP}"
         if head in ("ask", "project") and not arg:
@@ -297,6 +303,28 @@ class Brain:
         if not parsed:
             return "Usage: /move <note name> <Projects|Areas|Resources|Archives|Inbox>"
         return self.move_path(*parsed)
+
+    def show(self, arg: str, limit: int = 8000) -> str:
+        if not arg.strip():
+            return "Usage: /show <note or path>"
+        try:
+            note = find_note(self.vault, arg.strip())
+        except MoveError as exc:
+            return str(exc)
+        text = note.read_text(encoding="utf-8-sig", errors="replace").strip() or "(empty note)"
+        if len(text) > limit:
+            text = text[:limit] + f"\n\n[cut: {len(text) - limit} more characters; open it in Obsidian]"
+        return f"{note.relative_to(self.vault).as_posix()}\n\n{text}"
+
+    def rename(self, arg: str) -> str:
+        old, sep, new = arg.partition(">")
+        if not sep or not old.strip() or not new.strip():
+            return "Usage: /rename <note or path> > <new name>\ne.g. /rename Inbox/Clash > Clash notes"
+        try:
+            before, after = rename_note(self.vault, old.strip(), new)
+        except MoveError as exc:
+            return f"Not renamed: {exc}"
+        return f"Renamed: {before}  ->  {after}\nSend /file to file it, and /sync to refresh its title in search."
 
     def move_path(self, note: str, category: str) -> str:
         try:

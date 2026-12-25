@@ -74,6 +74,26 @@ def find_note(vault: Path, query: str) -> Path:
     raise MoveError(f"No note named {query!r}.{hint}")
 
 
+def rename_note(vault: Path, query: str, new_name: str) -> tuple[str, str]:
+    """Rename a note in its own folder. Never overwrites. Returns (old path, new path) in the vault."""
+    note = find_note(vault, query)
+    name = new_name.strip()
+    if name.lower().endswith(".md"):
+        name = name[:-3].strip()
+    if not name or name.startswith(".") or set(name) & set('\\/:*?"<>|#^[]'):
+        raise MoveError('Give a plain name without \\ / : * ? " < > | # ^ [ ]')
+    target = note.with_name(name + ".md")
+    if any(p != note and p.name.casefold() == target.name.casefold() for p in discover_notes(vault)):
+        raise MoveError(f"A note called {name!r} already exists; pick another name.")
+    old = note.relative_to(vault).as_posix()
+    try:
+        note.rename(target)
+    except OSError as exc:
+        raise MoveError(str(exc)) from exc
+    note_moved(vault, old, target)
+    return old, target.relative_to(vault).as_posix()
+
+
 def ai_view(records: list[dict[str, Any]], vault: Path, note_path: Path) -> dict[str, Any]:
     """Gemini's latest analysis of this note (found by where it was filed, or where it was analysed)."""
     rel = _key(note_path.relative_to(vault).as_posix())
