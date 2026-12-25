@@ -80,6 +80,7 @@ def _embed_missing(cache: sqlite3.Connection, embedder: Any, texts: list[str], u
         if h not in have and h not in todo:
             todo[h] = text
     items = list(todo.items())
+    batch = min(batch, getattr(embedder, "batch", batch))  # smaller steps on slow machines, saved each time
     for i in range(0, len(items), batch):
         chunk = items[i:i + batch]
         vectors = embedder.embed_documents([t for _, t in chunk])

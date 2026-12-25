@@ -29,8 +29,25 @@ def l2_normalise(vec: list[float]) -> list[float]:
     return [x / norm for x in vec]
 
 
+def _env_number(name: str, default: int) -> int:
+    """A positive whole number from the environment or .env, else the default."""
+    try:
+        from dotenv import load_dotenv
+        load_dotenv()
+    except ImportError:
+        pass
+    try:
+        value = int(os.getenv(name, "").strip())
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
 class OllamaEmbedder:
-    def __init__(self, model: str = "bge-m3", host: str | None = None, timeout: float = 120.0):
+    def __init__(self, model: str = "bge-m3", host: str | None = None, timeout: float | None = None):
+        # A slow CPU can need minutes per request, so both limits can be set in .env.
+        timeout = timeout or _env_number("OLLAMA_TIMEOUT", 600)
+        self.batch = _env_number("OLLAMA_BATCH", 4)
         host = host or os.getenv("OLLAMA_HOST") or "http://localhost:11434"
         if not host.startswith(("http://", "https://")):
             host = "http://" + host  # OLLAMA_HOST is often written as 127.0.0.1:11434
@@ -53,13 +70,17 @@ class OllamaEmbedder:
                 raise RuntimeError(f"Ollama does not have the model {self.model!r}. Run: ollama pull {self.model}") from exc
             raise RuntimeError(f"Ollama returned HTTP {exc.code}: {body}") from exc
         except (urllib.error.URLError, ConnectionError, TimeoutError) as exc:
+            if isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError):
+                raise RuntimeError(f"Ollama did not answer within {self.timeout:.0f}s (a slow CPU, not a lost "
+                                   "connection). Raise OLLAMA_TIMEOUT or lower OLLAMA_BATCH in .env.") from exc
             raise RuntimeError(f"Cannot reach Ollama at {self.host}. Is the Ollama app running? ({exc})") from exc
         vectors = data.get("embeddings")
         if not vectors or len(vectors) != len(texts) or not all(vectors):
             raise RuntimeError(f"Unexpected reply from Ollama /api/embed: {str(data)[:200]}")
         return vectors
 
-    def embed_documents(self, texts: list[str], batch: int = 16) -> list[list[float]]:
+    def embed_documents(self, texts: list[str], batch: int | None = None) -> list[list[float]]:
+        batch = batch or self.batch
         out: list[list[float]] = []
         for i in range(0, len(texts), batch):
             out.extend(self._post(texts[i:i + batch]))
